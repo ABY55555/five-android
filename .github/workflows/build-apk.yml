@@ -16,105 +16,129 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
 
-      - name: Create Flutter project & inject FIVE files
+      - name: Create Flutter project and inject FIVE code
         run: |
-          flutter create --org com.aby --project-name five_android build_app
+          flutter create --org com.aby --project-name five_android --platforms=android build_app
           cd build_app
           flutter pub add flutter_inappwebview permission_handler
+
           cp ../main.dart lib/main.dart
 
           PKG_DIR="android/app/src/main/kotlin/com/aby/five_android"
           mkdir -p "$PKG_DIR"
           { echo "package com.aby.five_android"; echo ""; cat ../MainActivity.kt; } > "$PKG_DIR/MainActivity.kt"
           { echo "package com.aby.five_android"; echo ""; cat ../FiveAccessibilityService.kt; } > "$PKG_DIR/FiveAccessibilityService.kt"
+          { echo "package com.aby.five_android"; echo ""; cat ../FiveOverlayService.kt; } > "$PKG_DIR/FiveOverlayService.kt"
 
-          mkdir -p "android/app/src/main/res/xml"
-          cat << 'XML' > android/app/src/main/res/xml/accessibility_service_config.xml
+          mkdir -p android/app/src/main/res/xml
+          cat << 'EOF' > android/app/src/main/res/xml/accessibility_service_config.xml
           <?xml version="1.0" encoding="utf-8"?>
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
               android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
-              android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
-              android:canPerformGestures="true"
+              android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows"
               android:canRetrieveWindowContent="true"
               android:notificationTimeout="100" />
-          XML
+          EOF
 
-          python3 - << 'EOF'
-          import os, glob, re
+          python3 - << 'PY'
+          import re, pathlib, glob
 
-          manifest_path = "android/app/src/main/AndroidManifest.xml"
-          with open(manifest_path, "r") as f:
-              text = f.read()
+          # 1. Patch AndroidManifest.xml: label, permissions, queries, services
+          mpath = pathlib.Path("android/app/src/main/AndroidManifest.xml")
+          txt = mpath.read_text()
 
-          perms = """
-              <uses-permission android:name="android.permission.INTERNET" />
-              <uses-permission android:name="android.permission.RECORD_AUDIO" />
-              <uses-permission android:name="android.permission.CAMERA" />
-              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
-              <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
-              <queries>
+          txt = txt.replace('android:label="five_android"', 'android:label="FIVE"')
+
+          perms = [
+              'android.permission.INTERNET',
+              'android.permission.RECORD_AUDIO',
+              'android.permission.CAMERA',
+              'android.permission.MODIFY_AUDIO_SETTINGS',
+              'android.permission.SYSTEM_ALERT_WINDOW',
+              'android.permission.FOREGROUND_SERVICE',
+              'android.permission.FOREGROUND_SERVICE_MICROPHONE',
+              'android.permission.POST_NOTIFICATIONS',
+              'android.permission.WAKE_LOCK',
+              'com.android.alarm.permission.SET_ALARM',
+          ]
+          inject = "\n".join(
+              f'    <uses-permission android:name="{p}"/>'
+              for p in perms if p not in txt
+          )
+          if inject:
+              txt = txt.replace("<application", inject + "\n    <application", 1)
+
+          if "<queries>" not in txt:
+              queries = """    <queries>
                   <intent>
                       <action android:name="android.intent.action.MAIN" />
                       <category android:name="android.intent.category.LAUNCHER" />
                   </intent>
-              </queries>
-          """
-          if "RECORD_AUDIO" not in text:
-              text = text.replace("<application", perms + "\n    <application", 1)
+              </queries>\n"""
+              txt = txt.replace("<application", queries + "    <application", 1)
 
-          service = """
-              <service
+          services = ""
+          if "FiveAccessibilityService" not in txt:
+              services += """        <service
                   android:name=".FiveAccessibilityService"
-                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
-                  android:exported="true">
+                  android:exported="true"
+                  android:label="FIVE"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
                   <intent-filter>
                       <action android:name="android.accessibilityservice.AccessibilityService" />
                   </intent-filter>
                   <meta-data
                       android:name="android.accessibilityservice"
                       android:resource="@xml/accessibility_service_config" />
-              </service>
-          """
-          if "FiveAccessibilityService" not in text:
-              text = text.replace("</application>", service + "\n    </application>", 1)
+              </service>\n"""
+          if "FiveOverlayService" not in txt:
+              services += """        <service
+                  android:name=".FiveOverlayService"
+                  android:exported="false"
+                  android:foregroundServiceType="microphone" />\n"""
+          if services:
+              txt = txt.replace("</application>", services + "    </application>", 1)
 
-          with open(manifest_path, "w") as f:
-              f.write(text)
+          mpath.write_text(txt)
 
-          pub_cache = os.path.expanduser("~/.pub-cache/hosted/pub.dev")
-          for p in glob.glob(f"{pub_cache}/**/build.gradle*", recursive=True):
-              with open(p, "r", errors="ignore") as f:
-                  content = f.read()
-              if "proguard-android.txt" in content:
-                  content = content.replace("proguard-android.txt", "proguard-android-optimize.txt")
-                  with open(p, "w") as f:
-                      f.write(content)
+          # 2. Force compileSdk = 37, minSdk = 21, disable minify
+          for gname in ["android/app/build.gradle.kts", "android/app/build.gradle"]:
+              gp = pathlib.Path(gname)
+              if gp.exists():
+                  gt = gp.read_text()
+                  gt = re.sub(r'compileSdk\s*=\s*[^\s]+', 'compileSdk = 37', gt)
+                  gt = re.sub(r'compileSdkVersion\s+[^\s]+', 'compileSdkVersion 37', gt)
+                  gt = re.sub(r'minSdk\s*=\s*[^\s]+', 'minSdk = 21', gt)
+                  gt = re.sub(r'minSdkVersion\s+[^\s]+', 'minSdkVersion 21', gt)
+                  gt = re.sub(r'isMinifyEnabled\s*=\s*true', 'isMinifyEnabled = false', gt)
+                  gt = re.sub(r'minifyEnabled\s+true', 'minifyEnabled false', gt)
+                  gt = re.sub(r'isShrinkResources\s*=\s*true', 'isShrinkResources = false', gt)
+                  gt = re.sub(r'shrinkResources\s+true', 'shrinkResources false', gt)
+                  gp.write_text(gt)
 
-          for gp in ["android/app/build.gradle.kts", "android/app/build.gradle"]:
-              if os.path.exists(gp):
-                  with open(gp, "r") as f:
-                      g = f.read()
-                  g = re.sub(r"compileSdk\s*=\s*[^\s]+", "compileSdk = 37", g)
-                  g = re.sub(r"compileSdkVersion\s+[^\s]+", "compileSdkVersion 37", g)
-                  g = g.replace("proguard-android.txt", "proguard-android-optimize.txt")
-                  g = g.replace("flutter.minSdkVersion", "21")
-                  if "isMinifyEnabled" in g:
-                      g = g.replace("isMinifyEnabled = true", "isMinifyEnabled = false")
-                  with open(gp, "w") as f:
-                      f.write(g)
-          EOF
+          # 3. Fix deprecated proguard-android.txt in pub-cache plugins
+          for p in glob.glob("/home/runner/.pub-cache/hosted/pub.dev/**/build.gradle*", recursive=True):
+              fp = pathlib.Path(p)
+              try:
+                  content = fp.read_text()
+                  if "proguard-android.txt" in content:
+                      fp.write_text(content.replace("proguard-android.txt", "proguard-android-optimize.txt"))
+              except Exception:
+                  pass
+          PY
 
       - name: Build release APK
-        working-directory: build_app
-        run: flutter build apk --release
+        run: |
+          cd build_app
+          flutter build apk --release
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
