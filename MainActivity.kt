@@ -26,6 +26,20 @@ class MainActivity : FlutterActivity() {
                             val ok = launchAppByName(name)
                             result.success(mapOf("ok" to ok, "message" to if (ok) "Opened $name" else "App not found: $name"))
                         }
+                        "youtubeSearch" -> {
+                            val query = (call.argument<String>("query") ?: "").trim()
+                            val encoded = Uri.encode(query)
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$encoded")).apply {
+                                setPackage("com.google.android.youtube")
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            try {
+                                startActivity(intent)
+                            } catch (_: Exception) {
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$encoded")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            }
+                            result.success(mapOf("ok" to true, "message" to "Searching YouTube for $query"))
+                        }
                         "flashlight" -> {
                             val on = call.argument<Boolean>("on") ?: false
                             val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -80,11 +94,66 @@ class MainActivity : FlutterActivity() {
                         }
                         "openUrl" -> {
                             val url = call.argument<String>("url") ?: ""
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            startActivity(intent)
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                             result.success(mapOf("ok" to true, "message" to "Opened link"))
+                        }
+                        "accessibilityStatus" -> {
+                            val enabled = FiveAccessibilityService.isEnabled()
+                            result.success(mapOf("ok" to true, "enabled" to enabled, "message" to if (enabled) "Accessibility active" else "Enable FIVE in Settings -> Accessibility"))
+                        }
+                        "openAccessibilitySettings" -> {
+                            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            result.success(mapOf("ok" to true, "message" to "Opened Accessibility Settings"))
+                        }
+                        "readScreen" -> {
+                            val svc = FiveAccessibilityService.instance
+                            if (svc == null) {
+                                result.success(mapOf("ok" to false, "message" to "Enable FIVE in Android Accessibility Settings first"))
+                            } else {
+                                val items = svc.getScreenText()
+                                result.success(mapOf("ok" to true, "items" to items, "message" to items.joinToString(" | ")))
+                            }
+                        }
+                        "tapText" -> {
+                            val svc = FiveAccessibilityService.instance
+                            val text = call.argument<String>("text") ?: ""
+                            if (svc == null) {
+                                result.success(mapOf("ok" to false, "message" to "Enable FIVE in Android Accessibility Settings first"))
+                            } else {
+                                val ok = svc.tapText(text)
+                                result.success(mapOf("ok" to ok, "message" to if (ok) "Tapped $text" else "Could not find '$text' on screen"))
+                            }
+                        }
+                        "typeText" -> {
+                            val svc = FiveAccessibilityService.instance
+                            val text = call.argument<String>("text") ?: ""
+                            val submit = call.argument<Boolean>("submit") ?: false
+                            if (svc == null) {
+                                result.success(mapOf("ok" to false, "message" to "Enable FIVE in Android Accessibility Settings first"))
+                            } else {
+                                val ok = svc.typeText(text, submit)
+                                result.success(mapOf("ok" to ok, "message" to if (ok) "Typed text" else "No active input field found"))
+                            }
+                        }
+                        "scroll" -> {
+                            val svc = FiveAccessibilityService.instance
+                            val dir = call.argument<String>("direction") ?: "down"
+                            if (svc == null) {
+                                result.success(mapOf("ok" to false, "message" to "Enable FIVE in Android Accessibility Settings first"))
+                            } else {
+                                val ok = svc.scroll(dir)
+                                result.success(mapOf("ok" to ok, "message" to if (ok) "Scrolled $dir" else "Could not scroll $dir"))
+                            }
+                        }
+                        "nav" -> {
+                            val svc = FiveAccessibilityService.instance
+                            val action = call.argument<String>("action") ?: "back"
+                            if (svc == null) {
+                                result.success(mapOf("ok" to false, "message" to "Enable FIVE in Android Accessibility Settings first"))
+                            } else {
+                                val ok = svc.nav(action)
+                                result.success(mapOf("ok" to ok, "message" to if (ok) "Performed $action" else "Invalid nav action"))
+                            }
                         }
                         else -> result.success(mapOf("ok" to false, "message" to "Unknown action: ${call.method}"))
                     }
