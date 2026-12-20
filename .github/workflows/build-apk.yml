@@ -33,14 +33,27 @@ jobs:
           PKG_DIR="android/app/src/main/kotlin/com/aby/five_android"
           mkdir -p "$PKG_DIR"
           { echo "package com.aby.five_android"; echo ""; cat ../MainActivity.kt; } > "$PKG_DIR/MainActivity.kt"
+          { echo "package com.aby.five_android"; echo ""; cat ../FiveAccessibilityService.kt; } > "$PKG_DIR/FiveAccessibilityService.kt"
+
+          mkdir -p "android/app/src/main/res/xml"
+          cat << 'XML' > android/app/src/main/res/xml/accessibility_service_config.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
+              android:canPerformGestures="true"
+              android:canRetrieveWindowContent="true"
+              android:notificationTimeout="100" />
+          XML
 
           python3 - << 'EOF'
           import os, glob, re
 
-          # 1. Inject Android permissions + <queries>
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           with open(manifest_path, "r") as f:
               text = f.read()
+
           perms = """
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -56,10 +69,26 @@ jobs:
           """
           if "RECORD_AUDIO" not in text:
               text = text.replace("<application", perms + "\n    <application", 1)
+
+          service = """
+              <service
+                  android:name=".FiveAccessibilityService"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+                  android:exported="true">
+                  <intent-filter>
+                      <action android:name="android.accessibilityservice.AccessibilityService" />
+                  </intent-filter>
+                  <meta-data
+                      android:name="android.accessibilityservice"
+                      android:resource="@xml/accessibility_service_config" />
+              </service>
+          """
+          if "FiveAccessibilityService" not in text:
+              text = text.replace("</application>", service + "\n    </application>", 1)
+
           with open(manifest_path, "w") as f:
               f.write(text)
 
-          # 2. Patch deprecated proguard-android.txt -> proguard-android-optimize.txt in pub-cache plugins
           pub_cache = os.path.expanduser("~/.pub-cache/hosted/pub.dev")
           for p in glob.glob(f"{pub_cache}/**/build.gradle*", recursive=True):
               with open(p, "r", errors="ignore") as f:
@@ -68,9 +97,7 @@ jobs:
                   content = content.replace("proguard-android.txt", "proguard-android-optimize.txt")
                   with open(p, "w") as f:
                       f.write(content)
-                  print(f"Patched proguard in: {p}")
 
-          # 3. Set compileSdk = 37, minSdk >= 21, and disable minify in app build.gradle(.kts)
           for gp in ["android/app/build.gradle.kts", "android/app/build.gradle"]:
               if os.path.exists(gp):
                   with open(gp, "r") as f:
@@ -83,7 +110,6 @@ jobs:
                       g = g.replace("isMinifyEnabled = true", "isMinifyEnabled = false")
                   with open(gp, "w") as f:
                       f.write(g)
-                  print(f"Updated app gradle: {gp}")
           EOF
 
       - name: Build release APK
