@@ -1,8 +1,10 @@
+import android.app.Activity
 import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -16,7 +18,9 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
     private val CHANNEL = "com.aby.five/native"
+    private val REQ_SCREEN_CAPTURE = 5002
     private var torchOn = false
+    private var pendingScreenCaptureResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -245,6 +249,45 @@ class MainActivity : FlutterActivity() {
                             startActivity(intent)
                             result.success(mapOf("ok" to true, "message" to "FIVE brought to front"))
                         }
+                        "screenCaptureStatus" -> {
+                            result.success(
+                                mapOf(
+                                    "ok" to true,
+                                    "active" to FiveScreenCaptureService.isRunning,
+                                    "message" to if (FiveScreenCaptureService.isRunning) "Screen vision active" else "Screen vision off"
+                                )
+                            )
+                        }
+                        "startScreenCapture" -> {
+                            if (FiveScreenCaptureService.isRunning) {
+                                result.success(mapOf("ok" to true, "active" to true, "message" to "Screen vision already active"))
+                            } else if (pendingScreenCaptureResult != null) {
+                                result.success(mapOf("ok" to false, "message" to "Screen permission dialog already open"))
+                            } else {
+                                val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                pendingScreenCaptureResult = result
+                                @Suppress("DEPRECATION")
+                                startActivityForResult(mpm.createScreenCaptureIntent(), REQ_SCREEN_CAPTURE)
+                            }
+                        }
+                        "captureScreenFrame" -> {
+                            val svc = FiveScreenCaptureService.instance
+                            if (svc == null || !FiveScreenCaptureService.isRunning) {
+                                result.success(mapOf("ok" to false, "message" to "Start screen share first"))
+                            } else {
+                                val b64 = svc.captureFrameBase64()
+                                if (b64 != null) {
+                                    result.success(mapOf("ok" to true, "mimeType" to "image/jpeg", "base64" to b64))
+                                } else {
+                                    result.success(mapOf("ok" to false, "message" to "No new frame ready yet"))
+                                }
+                            }
+                        }
+                        "stopScreenCapture" -> {
+                            val svcIntent = Intent(this, FiveScreenCaptureService::class.java)
+                            stopService(svcIntent)
+                            result.success(mapOf("ok" to true, "active" to false, "message" to "Screen vision stopped"))
+                        }
                         else -> result.notImplemented()
                     }
                 } catch (e: Exception) {
@@ -253,17 +296,58 @@ class MainActivity : FlutterActivity() {
             }
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_SCREEN_CAPTURE) {
+            val cb = pendingScreenCaptureResult
+            pendingScreenCaptureResult = null
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                val svcIntent = Intent(this, FiveScreenCaptureService::class.java).apply {
+                    action = FiveScreenCaptureService.ACTION_START
+                    putExtra(FiveScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
+                    putExtra(FiveScreenCaptureService.EXTRA_DATA, data)
+                }
+                ContextCompat.startForegroundService(this, svcIntent)
+                cb?.success(mapOf("ok" to true, "active" to true, "message" to "Screen vision started"))
+            } else {
+                cb?.success(mapOf("ok" to false, "active" to false, "message" to "Screen share cancelled"))
+            }
+        }
+    }
+
     private fun openAppByName(name: String): Map<String, Any> {
         if (name.isEmpty()) return mapOf("ok" to false, "message" to "App name is empty")
         val pm = packageManager
+        val lower = name.lowercase().trim()
+
+        val aliases = mapOf(
+            "youtube" to "com.google.android.youtube",
+            "whatsapp" to "com.whatsapp",
+            "instagram" to "com.instagram.android",
+            "telegram" to "org.telegram.messenger",
+            "chrome" to "com.android.chrome",
+            "spotify" to "com.spotify.music",
+            "gmail" to "com.google.android.gm",
+            "maps" to "com.google.android.apps.maps",
+            "play store" to "com.android.vending",
+            "settings" to "com.android.settings"
+        )
+        aliases[lower]?.let { pkg ->
+            val direct = pm.getLaunchIntentForPackage(pkg)
+            if (direct != null) {
+                direct.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                startActivity(direct)
+                return mapOf("ok" to true, "message" to "Opened $name")
+            }
+        }
+
         val intent = Intent(Intent.ACTION_MAIN, null).apply {
             addCategory(Intent.CATEGORY_LAUNCHER)
         }
         val apps = pm.queryIntentActivities(intent, 0)
-        val lower = name.lowercase()
         val match = apps.firstOrNull {
-            val label = it.loadLabel(pm).toString().lowercase()
-            label == lower
+            it.loadLabel(pm).toString().lowercase() == lower
         } ?: apps.firstOrNull {
             val label = it.loadLabel(pm).toString().lowercase()
             label.contains(lower) || it.activityInfo.packageName.lowercase().contains(lower)
