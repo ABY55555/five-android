@@ -55,6 +55,13 @@ class FiveOverlayService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListening = false
+    private var handsFreeEnabled = false
+
+    private val restartRunnable = Runnable {
+        if (handsFreeEnabled && isRunning && !isListening) {
+            startListeningInternal()
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -81,7 +88,9 @@ class FiveOverlayService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         isRunning = false
-        stopListening()
+        handsFreeEnabled = false
+        mainHandler.removeCallbacks(restartRunnable)
+        stopListeningInternal()
         destroyRecognizer()
         removeBubble()
         releaseWakeLock()
@@ -98,7 +107,7 @@ class FiveOverlayService : Service() {
                 "FIVE Background Service",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Keeps FIVE floating control active over other apps"
+                description = "Keeps FIVE hands-free floating control active over other apps"
                 setShowBadge(false)
             }
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -125,7 +134,7 @@ class FiveOverlayService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("FIVE floating control")
-            .setContentText("Tap 5 bubble to speak • Long-press to open app")
+            .setContentText("Tap 5 orb for Hands-Free • Long-press to open app")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .setContentIntent(openPending)
@@ -173,11 +182,12 @@ class FiveOverlayService : Service() {
         ).toInt()
     }
 
-    private fun setBubbleListeningVisual(listening: Boolean) {
-        val strokeColor = if (listening) "#FFF59E0B" else "#FF60A5FA"
-        val bgColor = if (listening) "#F21E1B0A" else "#E60B1021"
+    private fun updateBubbleVisual() {
+        val active = handsFreeEnabled || isListening
+        val strokeColor = if (active) "#FFF59E0B" else "#FF60A5FA"
+        val bgColor = if (active) "#F21E1B0A" else "#E60B1021"
         bubbleBg?.setColor(Color.parseColor(bgColor))
-        bubbleBg?.setStroke(dp(if (listening) 3 else 2), Color.parseColor(strokeColor))
+        bubbleBg?.setStroke(dp(if (active) 3 else 2), Color.parseColor(strokeColor))
     }
 
     private fun showBubble() {
@@ -259,7 +269,7 @@ class FiveOverlayService : Service() {
                 }
                 MotionEvent.ACTION_UP -> {
                     if (!moved) {
-                        toggleListening()
+                        toggleHandsFree()
                     }
                     true
                 }
@@ -268,7 +278,7 @@ class FiveOverlayService : Service() {
         }
 
         container.setOnLongClickListener {
-            stopListening()
+            disableHandsFree(showToast = false)
             val openIntent = Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             }
@@ -296,45 +306,72 @@ class FiveOverlayService : Service() {
         }
     }
 
-    private fun toggleListening() {
+    private fun toggleHandsFree() {
         mainHandler.post {
-            if (isListening) {
-                stopListening()
-                return@post
-            }
-            val hasMic = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!hasMic) {
-                toast("Allow Microphone permission in Settings")
-                return@post
-            }
-            if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                toast("Speech recognition unavailable")
-                return@post
-            }
-            ensureRecognizer()
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            }
-            try {
-                isListening = true
-                setBubbleListeningVisual(true)
-                speechRecognizer?.startListening(intent)
-                toast("Listening...")
-            } catch (e: Exception) {
-                isListening = false
-                setBubbleListeningVisual(false)
-                toast("Mic error: ${e.message}")
+            if (handsFreeEnabled) {
+                disableHandsFree(showToast = true)
+            } else {
+                enableHandsFree()
             }
         }
     }
 
-    private fun stopListening() {
+    private fun enableHandsFree() {
+        val hasMic = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic) {
+            toast("Allow Microphone permission in Settings")
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            toast("Speech recognition unavailable")
+            return
+        }
+        handsFreeEnabled = true
+        updateBubbleVisual()
+        toast("Hands-Free ON")
+        startListeningInternal()
+    }
+
+    private fun disableHandsFree(showToast: Boolean) {
+        handsFreeEnabled = false
+        mainHandler.removeCallbacks(restartRunnable)
+        stopListeningInternal()
+        updateBubbleVisual()
+        if (showToast) toast("Hands-Free OFF")
+    }
+
+    private fun scheduleRestart(delayMs: Long) {
+        mainHandler.removeCallbacks(restartRunnable)
+        if (handsFreeEnabled && isRunning) {
+            mainHandler.postDelayed(restartRunnable, delayMs)
+        }
+    }
+
+    private fun startListeningInternal() {
+        if (!handsFreeEnabled || !isRunning || isListening) return
+        ensureRecognizer()
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+        }
+        try {
+            isListening = true
+            updateBubbleVisual()
+            speechRecognizer?.startListening(intent)
+        } catch (_: Exception) {
+            isListening = false
+            updateBubbleVisual()
+            scheduleRestart(1200L)
+        }
+    }
+
+    private fun stopListeningInternal() {
         isListening = false
-        setBubbleListeningVisual(false)
+        updateBubbleVisual()
         try {
             speechRecognizer?.stopListening()
             speechRecognizer?.cancel()
@@ -351,15 +388,37 @@ class FiveOverlayService : Service() {
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() {
                     isListening = false
-                    setBubbleListeningVisual(false)
+                    updateBubbleVisual()
                 }
                 override fun onError(error: Int) {
                     isListening = false
-                    setBubbleListeningVisual(false)
+                    updateBubbleVisual()
+                    when (error) {
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                            disableHandsFree(showToast = false)
+                            toast("Allow Microphone permission in Settings")
+                        }
+                        SpeechRecognizer.ERROR_NO_MATCH,
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                            scheduleRestart(400L)
+                        }
+                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                        SpeechRecognizer.ERROR_CLIENT -> {
+                            destroyRecognizer()
+                            scheduleRestart(1000L)
+                        }
+                        SpeechRecognizer.ERROR_AUDIO -> {
+                            // Another app or call may be holding the mic; retry gently
+                            scheduleRestart(2500L)
+                        }
+                        else -> {
+                            scheduleRestart(900L)
+                        }
+                    }
                 }
                 override fun onResults(results: Bundle?) {
                     isListening = false
-                    setBubbleListeningVisual(false)
+                    updateBubbleVisual()
                     val heard = results
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()
@@ -367,6 +426,7 @@ class FiveOverlayService : Service() {
                     if (!heard.isNullOrEmpty()) {
                         executeSpokenCommand(heard)
                     }
+                    scheduleRestart(650L)
                 }
                 override fun onPartialResults(partialResults: Bundle?) {}
                 override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -384,6 +444,12 @@ class FiveOverlayService : Service() {
     private fun executeSpokenCommand(raw: String) {
         val lower = raw.lowercase().trim()
         val svc = FiveAccessibilityService.instance
+
+        // 0. Voice pause for Hands-Free
+        if (lower == "stop listening" || lower == "pause listening" || lower == "go to sleep" || lower == "sleep") {
+            disableHandsFree(showToast = true)
+            return
+        }
 
         // 1. Scroll / Navigation
         when {
@@ -413,6 +479,11 @@ class FiveOverlayService : Service() {
             }
             lower.contains("notification") -> {
                 svc?.performNav("notifications")
+                return
+            }
+            lower.contains("read screen") -> {
+                val txt = svc?.readScreenText()?.take(80)?.replace("\n", " | ")
+                toast(if (!txt.isNullOrBlank()) txt else "Nothing readable on screen")
                 return
             }
         }
