@@ -3,6 +3,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.SearchManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -12,10 +13,17 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -23,6 +31,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlin.math.abs
@@ -39,9 +48,13 @@ class FiveOverlayService : Service() {
         var isRunning: Boolean = false
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var windowManager: WindowManager? = null
     private var bubbleView: View? = null
+    private var bubbleBg: GradientDrawable? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var isListening = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -68,6 +81,8 @@ class FiveOverlayService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         isRunning = false
+        stopListening()
+        destroyRecognizer()
         removeBubble()
         releaseWakeLock()
     }
@@ -83,7 +98,7 @@ class FiveOverlayService : Service() {
                 "FIVE Background Service",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Keeps FIVE active while using other apps"
+                description = "Keeps FIVE floating control active over other apps"
                 setShowBadge(false)
             }
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -109,8 +124,8 @@ class FiveOverlayService : Service() {
         val stopPending = PendingIntent.getService(this, 1, stopIntent, piFlags)
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("FIVE is listening")
-            .setContentText("Tap to open • Floating control active")
+            .setContentTitle("FIVE floating control")
+            .setContentText("Tap 5 bubble to speak • Long-press to open app")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .setContentIntent(openPending)
@@ -158,6 +173,13 @@ class FiveOverlayService : Service() {
         ).toInt()
     }
 
+    private fun setBubbleListeningVisual(listening: Boolean) {
+        val strokeColor = if (listening) "#FFF59E0B" else "#FF60A5FA"
+        val bgColor = if (listening) "#F21E1B0A" else "#E60B1021"
+        bubbleBg?.setColor(Color.parseColor(bgColor))
+        bubbleBg?.setStroke(dp(if (listening) 3 else 2), Color.parseColor(strokeColor))
+    }
+
     private fun showBubble() {
         if (bubbleView != null) return
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -189,6 +211,7 @@ class FiveOverlayService : Service() {
             setColor(Color.parseColor("#E60B1021"))
             setStroke(dp(2), Color.parseColor("#FF60A5FA"))
         }
+        bubbleBg = bg
         container.background = bg
         container.elevation = dp(8).toFloat()
 
@@ -236,10 +259,7 @@ class FiveOverlayService : Service() {
                 }
                 MotionEvent.ACTION_UP -> {
                     if (!moved) {
-                        val openIntent = Intent(this, MainActivity::class.java).apply {
-                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                        }
-                        startActivity(openIntent)
+                        toggleListening()
                     }
                     true
                 }
@@ -248,7 +268,11 @@ class FiveOverlayService : Service() {
         }
 
         container.setOnLongClickListener {
-            stopSelf()
+            stopListening()
+            val openIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            startActivity(openIntent)
             true
         }
 
@@ -263,5 +287,253 @@ class FiveOverlayService : Service() {
             bubbleView?.let { windowManager?.removeView(it) }
         } catch (_: Exception) {}
         bubbleView = null
+        bubbleBg = null
+    }
+
+    private fun toast(msg: String) {
+        mainHandler.post {
+            Toast.makeText(applicationContext, "FIVE: $msg", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun toggleListening() {
+        mainHandler.post {
+            if (isListening) {
+                stopListening()
+                return@post
+            }
+            val hasMic = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasMic) {
+                toast("Allow Microphone permission in Settings")
+                return@post
+            }
+            if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                toast("Speech recognition unavailable")
+                return@post
+            }
+            ensureRecognizer()
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            }
+            try {
+                isListening = true
+                setBubbleListeningVisual(true)
+                speechRecognizer?.startListening(intent)
+                toast("Listening...")
+            } catch (e: Exception) {
+                isListening = false
+                setBubbleListeningVisual(false)
+                toast("Mic error: ${e.message}")
+            }
+        }
+    }
+
+    private fun stopListening() {
+        isListening = false
+        setBubbleListeningVisual(false)
+        try {
+            speechRecognizer?.stopListening()
+            speechRecognizer?.cancel()
+        } catch (_: Exception) {}
+    }
+
+    private fun ensureRecognizer() {
+        if (speechRecognizer != null) return
+        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+            setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {
+                    isListening = false
+                    setBubbleListeningVisual(false)
+                }
+                override fun onError(error: Int) {
+                    isListening = false
+                    setBubbleListeningVisual(false)
+                }
+                override fun onResults(results: Bundle?) {
+                    isListening = false
+                    setBubbleListeningVisual(false)
+                    val heard = results
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                    if (!heard.isNullOrEmpty()) {
+                        executeSpokenCommand(heard)
+                    }
+                }
+                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+        }
+    }
+
+    private fun destroyRecognizer() {
+        try {
+            speechRecognizer?.destroy()
+        } catch (_: Exception) {}
+        speechRecognizer = null
+    }
+
+    private fun executeSpokenCommand(raw: String) {
+        val lower = raw.lowercase().trim()
+        val svc = FiveAccessibilityService.instance
+
+        // 1. Scroll / Navigation
+        when {
+            lower.contains("scroll down") || lower == "down" -> {
+                val ok = svc?.scroll(true) == true
+                toast(if (ok) "Scrolled down" else "Enable FIVE in Accessibility")
+                return
+            }
+            lower.contains("scroll up") || lower == "up" -> {
+                val ok = svc?.scroll(false) == true
+                toast(if (ok) "Scrolled up" else "Enable FIVE in Accessibility")
+                return
+            }
+            lower == "back" || lower.contains("go back") || lower.contains("close") -> {
+                val ok = svc?.performNav("back") == true
+                toast(if (ok) "Back" else "Enable FIVE in Accessibility")
+                return
+            }
+            lower == "home" || lower.contains("go home") -> {
+                val ok = svc?.performNav("home") == true
+                toast(if (ok) "Home" else "Enable FIVE in Accessibility")
+                return
+            }
+            lower.contains("recents") || lower.contains("recent apps") -> {
+                svc?.performNav("recents")
+                return
+            }
+            lower.contains("notification") -> {
+                svc?.performNav("notifications")
+                return
+            }
+        }
+
+        // 2. YouTube search
+        if (lower.startsWith("search youtube") || lower.startsWith("youtube search") ||
+            (lower.contains("youtube") && lower.contains("search"))
+        ) {
+            val q = lower
+                .replace("open youtube and search", "")
+                .replace("search youtube for", "")
+                .replace("search youtube", "")
+                .replace("youtube search", "")
+                .replace("on youtube", "")
+                .replace("search", "")
+                .trim()
+            if (q.isNotEmpty()) {
+                launchYouTubeSearch(q)
+                return
+            }
+        }
+
+        // 3. Type message
+        val typePrefixes = listOf("type ", "write ", "message ")
+        for (p in typePrefixes) {
+            if (lower.startsWith(p)) {
+                val text = raw.substring(p.length).trim()
+                val ok = svc?.typeTextIntoFocusedOrInput(text) == true
+                toast(if (ok) "Typed: $text" else "No text box found")
+                return
+            }
+        }
+
+        // 4. Explicit Send (safety: only triggers when user says "send message" or "tap send")
+        if (lower == "tap send" || lower == "send message" || lower == "confirm send") {
+            val ok = svc?.clickByText("Send") == true
+            toast(if (ok) "Sent" else "Send button not found")
+            return
+        }
+
+        // 5. Ordinal tap ("open the third chat", "play first video", "tap 2nd")
+        val ordinalMap = listOf(
+            listOf("first", "1st", "one", " 1 ") to 1,
+            listOf("second", "2nd", "two", " 2 ") to 2,
+            listOf("third", "3rd", "three", " 3 ") to 3,
+            listOf("fourth", "4th", "four", " 4 ") to 4,
+            listOf("fifth", "5th", "five", " 5 ") to 5
+        )
+        if (lower.contains("chat") || lower.contains("video") || lower.contains("result") ||
+            lower.contains("first") || lower.contains("second") || lower.contains("third") ||
+            lower.contains("1st") || lower.contains("2nd") || lower.contains("3rd")
+        ) {
+            val padded = " $lower "
+            for ((words, idx) in ordinalMap) {
+                if (words.any { padded.contains(it) }) {
+                    val ok = svc?.clickNthItem(idx) == true
+                    toast(if (ok) "Opened #$idx" else "Couldn't open #$idx")
+                    return
+                }
+            }
+        }
+
+        // 6. Open app or tap chat/text by name
+        if (lower.startsWith("open ") || lower.startsWith("tap ") || lower.startsWith("click ")) {
+            val cleaned = raw
+                .replace(Regex("^(open|tap|click)\\s+(the\\s+)?", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("\\s+chat$", RegexOption.IGNORE_CASE), "")
+                .trim()
+
+            // First try tapping on the CURRENT screen (e.g. "open Aby chat" while inside WhatsApp)
+            if (svc != null && svc.clickByText(cleaned)) {
+                toast("Tapped $cleaned")
+                return
+            }
+            // Otherwise try launching an installed app (e.g. "open WhatsApp")
+            if (openAppByName(cleaned)) {
+                toast("Opening $cleaned")
+                return
+            }
+            toast("Couldn't find: $cleaned")
+            return
+        }
+
+        toast("Heard: $raw")
+    }
+
+    private fun launchYouTubeSearch(query: String) {
+        val ytIntent = Intent(Intent.ACTION_SEARCH).apply {
+            setPackage("com.google.android.youtube")
+            putExtra("query", query)
+            putExtra(SearchManager.QUERY, query)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        try {
+            startActivity(ytIntent)
+            toast("YouTube: $query")
+        } catch (_: Exception) {
+            val web = Intent(
+                Intent.ACTION_VIEW,
+                Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(query))
+            ).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
+            startActivity(web)
+        }
+    }
+
+    private fun openAppByName(name: String): Boolean {
+        val pm = packageManager
+        val intent = Intent(Intent.ACTION_MAIN, null).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+        }
+        val apps = pm.queryIntentActivities(intent, 0)
+        val lower = name.lowercase()
+        val match = apps.firstOrNull {
+            it.loadLabel(pm).toString().lowercase() == lower
+        } ?: apps.firstOrNull {
+            val label = it.loadLabel(pm).toString().lowercase()
+            label.contains(lower) || it.activityInfo.packageName.lowercase().contains(lower)
+        } ?: return false
+        val launch = pm.getLaunchIntentForPackage(match.activityInfo.packageName) ?: return false
+        launch.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        startActivity(launch)
+        return true
     }
 }
