@@ -53,7 +53,6 @@ class FiveAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow ?: return false
         val candidates = ArrayList<AccessibilityNodeInfo>()
 
-        // 1. Prefer direct children of the main scrollable list (WhatsApp chats / YouTube results)
         val listNode = findBestScrollableList(root)
         if (listNode != null) {
             for (i in 0 until listNode.childCount) {
@@ -66,7 +65,6 @@ class FiveAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 2. Fallback: collect clickable rows with text
         if (candidates.size < oneBasedIndex) {
             candidates.clear()
             collectClickableRows(root, candidates)
@@ -157,6 +155,48 @@ class FiveAccessibilityService : AccessibilityService() {
             depth++
         }
         return node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) ?: false
+    }
+
+    fun clickSendButton(): Boolean {
+        val root = rootInActiveWindow ?: return false
+
+        val knownIds = listOf(
+            "com.whatsapp:id/send",
+            "com.whatsapp.w4b:id/send",
+            "org.telegram.messenger:id/chat_send_button",
+            "com.instagram.android:id/row_thread_composer_button_send",
+            "com.google.android.apps.messaging:id/send_message_button_icon"
+        )
+        for (id in knownIds) {
+            val nodes = root.findAccessibilityNodeInfosByViewId(id)
+            if (!nodes.isNullOrEmpty()) {
+                if (clickNodeOrParent(nodes.first())) return true
+            }
+        }
+
+        val exact = findSendNode(root, exact = true) ?: findSendNode(root, exact = false)
+        return if (exact != null) clickNodeOrParent(exact) else false
+    }
+
+    private fun findSendNode(node: AccessibilityNodeInfo?, exact: Boolean): AccessibilityNodeInfo? {
+        if (node == null) return null
+        val t = node.text?.toString()?.trim()?.lowercase().orEmpty()
+        val d = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+        val id = node.viewIdResourceName?.lowercase().orEmpty()
+        val isVoice = d.contains("voice") || t.contains("voice")
+        val match = if (exact) {
+            t == "send" || d == "send" || d == "send message" || d == "send sms"
+        } else {
+            !isVoice && (t.contains("send") || d.contains("send") || id.contains("send"))
+        }
+        if (match && (node.isClickable || node.parent?.isClickable == true)) {
+            return node
+        }
+        for (i in 0 until node.childCount) {
+            val found = findSendNode(node.getChild(i), exact)
+            if (found != null) return found
+        }
+        return null
     }
 
     fun typeTextIntoFocusedOrInput(value: String): Boolean {
