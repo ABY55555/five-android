@@ -1,4 +1,5 @@
 import android.accessibilityservice.AccessibilityService
+import android.graphics.Rect
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -45,6 +46,73 @@ class FiveAccessibilityService : AccessibilityService() {
             if (out.size >= limit) break
             collectText(node.getChild(i), out, limit)
         }
+    }
+
+    fun clickNthItem(oneBasedIndex: Int): Boolean {
+        if (oneBasedIndex < 1) return false
+        val root = rootInActiveWindow ?: return false
+        val candidates = ArrayList<AccessibilityNodeInfo>()
+
+        // 1. Prefer direct children of the main scrollable list (WhatsApp chats / YouTube results)
+        val listNode = findBestScrollableList(root)
+        if (listNode != null) {
+            for (i in 0 until listNode.childCount) {
+                val child = listNode.getChild(i) ?: continue
+                val rect = Rect()
+                child.getBoundsInScreen(rect)
+                if (rect.height() >= 80 && hasVisibleText(child)) {
+                    candidates.add(child)
+                }
+            }
+        }
+
+        // 2. Fallback: collect clickable rows with text
+        if (candidates.size < oneBasedIndex) {
+            candidates.clear()
+            collectClickableRows(root, candidates)
+        }
+
+        val target = candidates.getOrNull(oneBasedIndex - 1) ?: return false
+        return clickNodeOrParent(target)
+    }
+
+    private fun findBestScrollableList(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        var best: AccessibilityNodeInfo? = null
+        if (node.isScrollable && node.childCount >= 2) {
+            best = node
+        }
+        for (i in 0 until node.childCount) {
+            val sub = findBestScrollableList(node.getChild(i))
+            if (sub != null && (best == null || sub.childCount > best.childCount)) {
+                best = sub
+            }
+        }
+        return best
+    }
+
+    private fun collectClickableRows(node: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>) {
+        if (node == null) return
+        if (node.isClickable) {
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (rect.height() >= 90 && rect.width() >= 200 && hasVisibleText(node)) {
+                out.add(node)
+                return
+            }
+        }
+        for (i in 0 until node.childCount) {
+            collectClickableRows(node.getChild(i), out)
+        }
+    }
+
+    private fun hasVisibleText(node: AccessibilityNodeInfo?): Boolean {
+        if (node == null) return false
+        if (!node.text.isNullOrBlank() || !node.contentDescription.isNullOrBlank()) return true
+        for (i in 0 until node.childCount) {
+            if (hasVisibleText(node.getChild(i))) return true
+        }
+        return false
     }
 
     fun clickByText(target: String): Boolean {
