@@ -67,6 +67,7 @@ jobs:
               'android.permission.FOREGROUND_SERVICE_MICROPHONE',
               'android.permission.POST_NOTIFICATIONS',
               'android.permission.WAKE_LOCK',
+              'android.permission.QUERY_ALL_PACKAGES',
               'com.android.alarm.permission.SET_ALARM',
           ]
           inject = "\n".join(
