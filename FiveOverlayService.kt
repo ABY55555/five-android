@@ -519,7 +519,7 @@ class FiveOverlayService : Service() {
 
         // 4. Explicit Send (safety: only triggers when user says "send message" or "tap send")
         if (lower == "tap send" || lower == "send message" || lower == "confirm send") {
-            val ok = svc?.clickByText("Send") == true
+            val ok = svc?.clickSendButton() == true
             toast(if (ok) "Sent" else "Send button not found")
             return
         }
