@@ -96,6 +96,18 @@ class FiveOverlayService : Service() {
         releaseWakeLock()
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        // Runs ONLY when you swipe FIVE away from Recents (NOT when switching to WhatsApp/YouTube)
+        try {
+            FiveAccessibilityService.instance?.disableForPayments()
+        } catch (_: Exception) {}
+        try {
+            stopService(Intent(this, FiveScreenCaptureService::class.java))
+        } catch (_: Exception) {}
+        stopSelf()
+    }
+    
     private fun canDrawOverlays(): Boolean {
         return Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
     }
