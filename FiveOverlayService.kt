@@ -34,6 +34,17 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 class FiveOverlayService : Service() {
@@ -43,6 +54,8 @@ class FiveOverlayService : Service() {
         const val ACTION_STOP = "com.aby.five_android.OVERLAY_STOP"
         private const val CHANNEL_ID = "five_background_channel"
         private const val NOTIF_ID = 5001
+        private const val AGENT_ENDPOINT = "https://project-five.ai.studio/api/agent-step"
+        private const val MAX_AGENT_STEPS = 10
 
         @Volatile
         var isRunning: Boolean = false
@@ -56,6 +69,13 @@ class FiveOverlayService : Service() {
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListening = false
     private var handsFreeEnabled = false
+
+    // Phase C: Universal AI Agent loop state
+    private val agentExecutor = Executors.newSingleThreadExecutor()
+    private val agentRunning = AtomicBoolean(false)
+    private val agentCancelled = AtomicBoolean(false)
+    private var pendingConfirmAction: JSONObject? = null
+    private var pendingConfirmGoal: String? = null
 
     private val restartRunnable = Runnable {
         if (handsFreeEnabled && isRunning && !isListening) {
@@ -89,6 +109,8 @@ class FiveOverlayService : Service() {
         super.onDestroy()
         isRunning = false
         handsFreeEnabled = false
+        agentCancelled.set(true)
+        agentExecutor.shutdownNow()
         mainHandler.removeCallbacks(restartRunnable)
         stopListeningInternal()
         destroyRecognizer()
@@ -107,7 +129,7 @@ class FiveOverlayService : Service() {
         } catch (_: Exception) {}
         stopSelf()
     }
-    
+
     private fun canDrawOverlays(): Boolean {
         return Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
     }
@@ -195,9 +217,17 @@ class FiveOverlayService : Service() {
     }
 
     private fun updateBubbleVisual() {
-        val active = handsFreeEnabled || isListening
-        val strokeColor = if (active) "#FFF59E0B" else "#FF60A5FA"
-        val bgColor = if (active) "#F21E1B0A" else "#E60B1021"
+        val active = handsFreeEnabled || isListening || agentRunning.get()
+        val strokeColor = when {
+            agentRunning.get() -> "#FF38BDF8"
+            active -> "#FFF59E0B"
+            else -> "#FF60A5FA"
+        }
+        val bgColor = when {
+            agentRunning.get() -> "#F2082032"
+            active -> "#F21E1B0A"
+            else -> "#E60B1021"
+        }
         bubbleBg?.setColor(Color.parseColor(bgColor))
         bubbleBg?.setStroke(dp(if (active) 3 else 2), Color.parseColor(strokeColor))
     }
@@ -281,7 +311,12 @@ class FiveOverlayService : Service() {
                 }
                 MotionEvent.ACTION_UP -> {
                     if (!moved) {
-                        toggleHandsFree()
+                        if (agentRunning.get()) {
+                            agentCancelled.set(true)
+                            toast("Task cancelled")
+                        } else {
+                            toggleHandsFree()
+                        }
                     }
                     true
                 }
@@ -290,6 +325,7 @@ class FiveOverlayService : Service() {
         }
 
         container.setOnLongClickListener {
+            agentCancelled.set(true)
             disableHandsFree(showToast = false)
             val openIntent = Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -420,7 +456,6 @@ class FiveOverlayService : Service() {
                             scheduleRestart(1000L)
                         }
                         SpeechRecognizer.ERROR_AUDIO -> {
-                            // Another app or call may be holding the mic; retry gently
                             scheduleRestart(2500L)
                         }
                         else -> {
@@ -457,60 +492,92 @@ class FiveOverlayService : Service() {
         val lower = raw.lowercase().trim()
         val svc = FiveAccessibilityService.instance
 
-        // 0. Voice pause for Hands-Free
+        // 0. Voice pause / cancel
         if (lower == "stop listening" || lower == "pause listening" || lower == "go to sleep" || lower == "sleep") {
+            agentCancelled.set(true)
             disableHandsFree(showToast = true)
             return
         }
+        if (lower == "stop task" || lower == "cancel task" || lower == "stop" || lower == "cancel") {
+            if (agentRunning.get() || pendingConfirmAction != null) {
+                agentCancelled.set(true)
+                pendingConfirmAction = null
+                pendingConfirmGoal = null
+                toast("Cancelled")
+                return
+            }
+        }
 
-        // 1. Scroll / Navigation
+        // 0b. Handle pending safety confirmation from Phase C agent
+        val pending = pendingConfirmAction
+        if (pending != null) {
+            if (lower == "yes" || lower == "confirm" || lower == "confirm send" || lower == "yes send" || lower == "go ahead" || lower == "do it") {
+                pendingConfirmAction = null
+                val goal = pendingConfirmGoal
+                pendingConfirmGoal = null
+                agentExecutor.execute {
+                    val outcome = executeAgentAction(pending)
+                    toast(outcome)
+                    if (!goal.isNullOrBlank()) {
+                        toast("Done")
+                    }
+                }
+                return
+            }
+            if (lower == "no" || lower == "don't" || lower == "nope" || lower == "abort") {
+                pendingConfirmAction = null
+                pendingConfirmGoal = null
+                toast("Action cancelled")
+                return
+            }
+        }
+
+        // 1. Fast local Scroll / Navigation
         when {
-            lower.contains("scroll down") || lower == "down" -> {
+            lower == "scroll down" || lower == "down" -> {
                 val ok = svc?.scroll(true) == true
                 toast(if (ok) "Scrolled down" else "Enable FIVE in Accessibility")
                 return
             }
-            lower.contains("scroll up") || lower == "up" -> {
+            lower == "scroll up" || lower == "up" -> {
                 val ok = svc?.scroll(false) == true
                 toast(if (ok) "Scrolled up" else "Enable FIVE in Accessibility")
                 return
             }
-            lower == "back" || lower.contains("go back") || lower.contains("close") -> {
+            lower == "back" || lower == "go back" -> {
                 val ok = svc?.performNav("back") == true
                 toast(if (ok) "Back" else "Enable FIVE in Accessibility")
                 return
             }
-            lower == "home" || lower.contains("go home") -> {
+            lower == "home" || lower == "go home" -> {
                 val ok = svc?.performNav("home") == true
                 toast(if (ok) "Home" else "Enable FIVE in Accessibility")
                 return
             }
-            lower.contains("recents") || lower.contains("recent apps") -> {
+            lower == "recents" || lower == "recent apps" -> {
                 svc?.performNav("recents")
                 return
             }
-            lower.contains("notification") -> {
+            lower == "notifications" || lower == "open notifications" -> {
                 svc?.performNav("notifications")
                 return
             }
-            lower.contains("read screen") -> {
+            lower == "read screen" -> {
                 val txt = svc?.readScreenText()?.take(80)?.replace("\n", " | ")
                 toast(if (!txt.isNullOrBlank()) txt else "Nothing readable on screen")
                 return
             }
         }
 
-        // 2. YouTube search
-        if (lower.startsWith("search youtube") || lower.startsWith("youtube search") ||
-            (lower.contains("youtube") && lower.contains("search"))
+        // 2. Simple one-step YouTube search (skip for multi-step like "and play the second video")
+        if ((lower.startsWith("search youtube") || lower.startsWith("youtube search")) &&
+            !lower.contains(" and ") && !lower.contains(" then ") && !lower.contains(" play ")
         ) {
             val q = lower
-                .replace("open youtube and search", "")
                 .replace("search youtube for", "")
                 .replace("search youtube", "")
                 .replace("youtube search", "")
                 .replace("on youtube", "")
-                .replace("search", "")
                 .trim()
             if (q.isNotEmpty()) {
                 launchYouTubeSearch(q)
@@ -518,10 +585,10 @@ class FiveOverlayService : Service() {
             }
         }
 
-        // 3. Type message
-        val typePrefixes = listOf("type ", "write ", "message ")
+        // 3. Explicit Type
+        val typePrefixes = listOf("type ", "write ")
         for (p in typePrefixes) {
-            if (lower.startsWith(p)) {
+            if (lower.startsWith(p) && !lower.contains(" and ")) {
                 val text = raw.substring(p.length).trim()
                 val ok = svc?.typeTextIntoFocusedOrInput(text) == true
                 toast(if (ok) "Typed: $text" else "No text box found")
@@ -529,57 +596,330 @@ class FiveOverlayService : Service() {
             }
         }
 
-        // 4. Explicit Send (safety: only triggers when user says "send message" or "tap send")
+        // 4. Explicit Send (safety: only when user explicitly asks to send)
         if (lower == "tap send" || lower == "send message" || lower == "confirm send") {
             val ok = svc?.clickSendButton() == true
             toast(if (ok) "Sent" else "Send button not found")
             return
         }
 
-        // 5. Ordinal tap ("open the third chat", "play first video", "tap 2nd")
-        val ordinalMap = listOf(
-            listOf("first", "1st", "one", " 1 ") to 1,
-            listOf("second", "2nd", "two", " 2 ") to 2,
-            listOf("third", "3rd", "three", " 3 ") to 3,
-            listOf("fourth", "4th", "four", " 4 ") to 4,
-            listOf("fifth", "5th", "five", " 5 ") to 5
-        )
-        if (lower.contains("chat") || lower.contains("video") || lower.contains("result") ||
-            lower.contains("first") || lower.contains("second") || lower.contains("third") ||
-            lower.contains("1st") || lower.contains("2nd") || lower.contains("3rd")
+        // 5. Simple single-step Open app / Tap text (skip for multi-step natural language)
+        if ((lower.startsWith("open ") || lower.startsWith("tap ") || lower.startsWith("click ")) &&
+            !lower.contains(" and ") && !lower.contains(" then ") && !lower.contains(",")
         ) {
-            val padded = " $lower "
-            for ((words, idx) in ordinalMap) {
-                if (words.any { padded.contains(it) }) {
-                    val ok = svc?.clickNthItem(idx) == true
-                    toast(if (ok) "Opened #$idx" else "Couldn't open #$idx")
-                    return
-                }
-            }
-        }
-
-        // 6. Open app or tap chat/text by name
-        if (lower.startsWith("open ") || lower.startsWith("tap ") || lower.startsWith("click ")) {
             val cleaned = raw
                 .replace(Regex("^(open|tap|click)\\s+(the\\s+)?", RegexOption.IGNORE_CASE), "")
                 .replace(Regex("\\s+chat$", RegexOption.IGNORE_CASE), "")
                 .trim()
 
-            // First try tapping on the CURRENT screen (e.g. "open Aby chat" while inside WhatsApp)
             if (svc != null && svc.clickByText(cleaned)) {
                 toast("Tapped $cleaned")
                 return
             }
-            // Otherwise try launching an installed app (e.g. "open WhatsApp")
             if (openAppByName(cleaned)) {
                 toast("Opening $cleaned")
                 return
             }
-            toast("Couldn't find: $cleaned")
+        }
+
+        // 6. Phase C: Universal AI Agent Loop for ANY natural-language / multi-step command
+        runUniversalAgentTask(raw)
+    }
+
+    // ---------- Phase C: Universal AI Agent Loop ----------
+
+    private fun runUniversalAgentTask(goal: String) {
+        if (FiveAccessibilityService.instance == null) {
+            toast("Enable FIVE in Accessibility first")
+            return
+        }
+        if (agentRunning.get()) {
+            toast("Task already running — say 'stop' first")
             return
         }
 
-        toast("Heard: $raw")
+        agentCancelled.set(false)
+        agentRunning.set(true)
+        mainHandler.post { updateBubbleVisual() }
+        toast("Working: $goal")
+
+        agentExecutor.execute {
+            val history = ArrayList< String >()
+            var lastHash = ""
+            var repeatHashCount = 0
+
+            try {
+                for (step in 1..MAX_AGENT_STEPS) {
+                    if (agentCancelled.get() || !isRunning) break
+
+                    val uiTree = captureUiTreeJson()
+                    val currentHash = uiTree.optString("treeHash", "")
+                    if (currentHash.isNotEmpty() && currentHash == lastHash) {
+                        repeatHashCount++
+                        if (repeatHashCount >= 3) {
+                            toast("Screen didn't change — stopped")
+                            break
+                        }
+                    } else {
+                        lastHash = currentHash
+                        repeatHashCount = 0
+                    }
+
+                    val stepJson = requestAgentStep(goal, step, history, uiTree)
+                    if (stepJson == null) {
+                        toast("Agent offline — try again")
+                        break
+                    }
+
+                    val actionObj = stepJson.optJSONObject("step") ?: stepJson
+                    val action = actionObj.optString("action", actionObj.optString("type", "")).trim()
+                    val reason = actionObj.optString("reason", actionObj.optString("message", ""))
+                    val requiresConfirm = actionObj.optBoolean("requiresConfirm", false) ||
+                        action.equals("askConfirm", ignoreCase = true) ||
+                        action.equals("confirm", ignoreCase = true)
+
+                    if (action.isEmpty() || action.equals("done", ignoreCase = true) || action.equals("finish", ignoreCase = true)) {
+                        toast(if (reason.isNotBlank()) reason else "Done")
+                        break
+                    }
+
+                    if (action.equals("fail", ignoreCase = true) || action.equals("error", ignoreCase = true)) {
+                        toast(if (reason.isNotBlank()) reason else "Couldn't complete task")
+                        break
+                    }
+
+                    if (requiresConfirm) {
+                        pendingConfirmAction = actionObj
+                        pendingConfirmGoal = goal
+                        val prompt = if (reason.isNotBlank()) reason else "Confirm action?"
+                        toast("$prompt (say yes or no)")
+                        break
+                    }
+
+                    val result = executeAgentAction(actionObj)
+                    history.add("Step $step: $action -> $result")
+                    if (reason.isNotBlank()) {
+                        toast(reason)
+                    }
+
+                    Thread.sleep(650L)
+                }
+            } catch (_: InterruptedException) {
+                // Stopped cleanly
+            } catch (_: Exception) {
+                toast("Task stopped")
+            } finally {
+                agentRunning.set(false)
+                mainHandler.post { updateBubbleVisual() }
+            }
+        }
+    }
+
+    private fun captureUiTreeJson(): JSONObject {
+        val svc = FiveAccessibilityService.instance ?: return JSONObject()
+        val holder = arrayOfNulls< Map< String, Any? > >(1)
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                holder[0] = svc.getUiTree(80, true)
+            } catch (_: Exception) {
+                holder[0] = null
+            } finally {
+                latch.countDown()
+            }
+        }
+        try {
+            latch.await(2L, TimeUnit.SECONDS)
+        } catch (_: Exception) {}
+        return mapToJson(holder[0] ?: emptyMap())
+    }
+
+    private fun mapToJson(map: Map< *, * >): JSONObject {
+        val obj = JSONObject()
+        for ((k, v) in map) {
+            if (k == null) continue
+            val key = k.toString()
+            when (v) {
+                null -> obj.put(key, JSONObject.NULL)
+                is Map< *, * > -> obj.put(key, mapToJson(v))
+                is List< * > -> obj.put(key, listToJson(v))
+                else -> obj.put(key, v)
+            }
+        }
+        return obj
+    }
+
+    private fun listToJson(list: List< * >): JSONArray {
+        val arr = JSONArray()
+        for (item in list) {
+            when (item) {
+                null -> arr.put(JSONObject.NULL)
+                is Map< *, * > -> arr.put(mapToJson(item))
+                is List< * > -> arr.put(listToJson(item))
+                else -> arr.put(item)
+            }
+        }
+        return arr
+    }
+
+    private fun requestAgentStep(goal: String, step: Int, history: List< String >, uiTree: JSONObject): JSONObject? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val payload = JSONObject().apply {
+                put("goal", goal)
+                put("step", step)
+                put("history", JSONArray(history))
+                put("uiTree", uiTree)
+            }
+
+            conn = (URL(AGENT_ENDPOINT).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 15000
+                readTimeout = 20000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("Accept", "application/json")
+            }
+
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                writer.write(payload.toString())
+                writer.flush()
+            }
+
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+            if (code !in 200..299 || body.isBlank()) null else JSONObject(body)
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun executeAgentAction(obj: JSONObject): String {
+        val svc = FiveAccessibilityService.instance ?: return "Accessibility off"
+        val action = obj.optString("action", obj.optString("type", "")).trim().lowercase()
+        val args = obj.optJSONObject("args") ?: obj
+
+        return when (action) {
+            "openapp", "open_app" -> {
+                val name = args.optString("name", args.optString("app", "")).trim()
+                if (name.isNotEmpty() && openAppByName(name)) "Opened $name" else "App not found: $name"
+            }
+            "tapnode", "tap_node" -> {
+                val nodeId = args.optString("nodeId", "").trim()
+                if (svc.tapNode(nodeId)) "Tapped $nodeId" else "Node not found: $nodeId"
+            }
+            "longpressnode", "long_press_node" -> {
+                val nodeId = args.optString("nodeId", "").trim()
+                val dur = args.optLong("durationMs", 700L)
+                if (svc.longPressNode(nodeId, dur)) "Long-pressed $nodeId" else "Long-press failed"
+            }
+            "typeinnode", "type_in_node" -> {
+                val nodeId = args.optString("nodeId", "").trim()
+                val text = args.optString("text", "")
+                val clearFirst = args.optBoolean("clearFirst", true)
+                if (svc.typeInNode(nodeId, text, clearFirst)) "Typed text" else "Type failed"
+            }
+            "taptext", "tap_text" -> {
+                val text = args.optString("text", "").trim()
+                if (svc.clickByText(text)) "Tapped $text" else "Text not found: $text"
+            }
+            "typetext", "type_text" -> {
+                val text = args.optString("text", "")
+                if (svc.typeTextIntoFocusedOrInput(text)) "Typed text" else "No input found"
+            }
+            "tapcoords", "tap_coords" -> {
+                val x = args.optDouble("x", -1.0).toFloat()
+                val y = args.optDouble("y", -1.0).toFloat()
+                if (x >= 0f && y >= 0f && svc.tapCoords(x, y)) "Tapped ($x,$y)" else "Tap failed"
+            }
+            "swipe" -> {
+                val dir = args.optString("direction", "").trim()
+                if (dir.isNotEmpty()) {
+                    if (svc.swipeDirection(dir)) "Swiped $dir" else "Swipe failed"
+                } else {
+                    val x1 = args.optDouble("x1", -1.0).toFloat()
+                    val y1 = args.optDouble("y1", -1.0).toFloat()
+                    val x2 = args.optDouble("x2", -1.0).toFloat()
+                    val y2 = args.optDouble("y2", -1.0).toFloat()
+                    val dur = args.optLong("durationMs", 350L)
+                    if (x1 >= 0f && svc.swipe(x1, y1, x2, y2, dur)) "Swiped" else "Swipe failed"
+                }
+            }
+            "swipedirection", "swipe_direction" -> {
+                val dir = args.optString("direction", "up")
+                if (svc.swipeDirection(dir)) "Swiped $dir" else "Swipe failed"
+            }
+            "scroll" -> {
+                val dir = args.optString("direction", "down").lowercase()
+                if (svc.scroll(dir != "up")) "Scrolled $dir" else "Scroll failed"
+            }
+            "nav", "performnav", "perform_nav", "systemaction", "system_action", "performsystemaction" -> {
+                val nav = args.optString("action", args.optString("nav", "")).trim()
+                if (svc.performSystemAction(nav)) "Done: $nav" else "Nav failed"
+            }
+            "opensettingspanel", "open_settings_panel" -> {
+                val panel = args.optString("panel", "wifi").trim().lowercase()
+                if (openSettingsPanel(panel)) "Opened $panel panel" else "Panel failed"
+            }
+            "setbrightness", "set_brightness" -> {
+                val level = args.optInt("level", -1)
+                if (setScreenBrightness(level)) "Brightness set to $level%" else "Allow Modify System Settings"
+            }
+            "wait" -> {
+                val ms = args.optLong("ms", 800L).coerceIn(200L, 4000L)
+                Thread.sleep(ms)
+                "Waited ${ms}ms"
+            }
+            else -> "Unknown action: $action"
+        }
+    }
+
+    private fun openSettingsPanel(panel: String): Boolean {
+        return try {
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                when (panel) {
+                    "wifi" -> Intent(Settings.Panel.ACTION_WIFI)
+                    "internet" -> Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
+                    "volume" -> Intent(Settings.Panel.ACTION_VOLUME)
+                    "nfc" -> Intent(Settings.Panel.ACTION_NFC)
+                    else -> Intent(Settings.ACTION_SETTINGS)
+                }
+            } else {
+                when (panel) {
+                    "wifi" -> Intent(Settings.ACTION_WIFI_SETTINGS)
+                    "volume" -> Intent(Settings.ACTION_SOUND_SETTINGS)
+                    else -> Intent(Settings.ACTION_SETTINGS)
+                }
+            }
+            intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun setScreenBrightness(percent: Int): Boolean {
+        if (percent !in 0..100) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.System.canWrite(this)) {
+            val perm = Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS).apply {
+                data = Uri.parse("package:$packageName")
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            startActivity(perm)
+            return false
+        }
+        return try {
+            val value = ((percent / 100f) * 255f).toInt().coerceIn(5, 255)
+            Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+            Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, value)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun launchYouTubeSearch(query: String) {
