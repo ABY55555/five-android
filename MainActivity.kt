@@ -80,6 +80,59 @@ class MainActivity : FlutterActivity() {
                                 else -> result.success(mapOf("ok" to false, "message" to "Invalid volume command"))
                             }
                         }
+                        "setBrightness" -> {
+                            val level = args["level"]?.toString()?.toIntOrNull()?.coerceIn(0, 100) ?: 50
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.System.canWrite(this)) {
+                                val intent = Intent(
+                                    Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                                    Uri.parse("package:$packageName")
+                                ).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
+                                startActivity(intent)
+                                result.success(mapOf("ok" to false, "message" to "Grant Modify system settings permission to adjust brightness"))
+                            } else {
+                                val brightnessValue = ((level / 100.0) * 255).toInt().coerceIn(5, 255)
+                                Settings.System.putInt(
+                                    contentResolver,
+                                    Settings.System.SCREEN_BRIGHTNESS_MODE,
+                                    Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+                                )
+                                Settings.System.putInt(
+                                    contentResolver,
+                                    Settings.System.SCREEN_BRIGHTNESS,
+                                    brightnessValue
+                                )
+                                result.success(mapOf("ok" to true, "message" to "Brightness set to $level%"))
+                            }
+                        }
+                        "openSettingsPanel" -> {
+                            val panel = args["panel"]?.toString()?.lowercase()?.trim().orEmpty()
+                            val intent = when (panel) {
+                                "wifi" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                    Intent(Settings.Panel.ACTION_WIFI)
+                                } else {
+                                    Intent(Settings.ACTION_WIFI_SETTINGS)
+                                }
+                                "internet" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                    Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
+                                } else {
+                                    Intent(Settings.ACTION_WIRELESS_SETTINGS)
+                                }
+                                "volume" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                    Intent(Settings.Panel.ACTION_VOLUME)
+                                } else {
+                                    Intent(Settings.ACTION_SOUND_SETTINGS)
+                                }
+                                "bluetooth" -> Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+                                "display" -> Intent(Settings.ACTION_DISPLAY_SETTINGS)
+                                "sound" -> Intent(Settings.ACTION_SOUND_SETTINGS)
+                                "dnd" -> Intent(Settings.ACTION_ZEN_MODE_PRIORITY_SETTINGS)
+                                "apps" -> Intent(Settings.ACTION_APPLICATION_SETTINGS)
+                                "accessibility" -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                else -> Intent(Settings.ACTION_SETTINGS)
+                            }.apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
+                            startActivity(intent)
+                            result.success(mapOf("ok" to true, "message" to "Opened $panel settings"))
+                        }
                         "battery" -> {
                             val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
                             val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
@@ -151,6 +204,92 @@ class MainActivity : FlutterActivity() {
                             startActivity(intent)
                             result.success(mapOf("ok" to true, "message" to "Opened Accessibility settings"))
                         }
+                        "getUiTree" -> {
+                            val svc = FiveAccessibilityService.instance
+                            if (svc == null) {
+                                result.success(mapOf("ok" to false, "message" to "Enable FIVE in Accessibility settings first", "nodes" to emptyList<Any>()))
+                            } else {
+                                val maxNodes = args["maxNodes"]?.toString()?.toIntOrNull() ?: 80
+                                val includeBounds = args["includeBounds"] != false
+                                result.success(svc.getUiTree(maxNodes, includeBounds))
+                            }
+                        }
+                        "tapNode" -> {
+                            val svc = FiveAccessibilityService.instance
+                            val nodeId = args["nodeId"]?.toString()?.trim().orEmpty()
+                            if (svc == null) {
+                                result.success(mapOf("ok" to false, "message" to "Enable FIVE in Accessibility settings first"))
+                            } else {
+                                val ok = svc.tapNode(nodeId)
+                                result.success(mapOf("ok" to ok, "message" to if (ok) "Tapped $nodeId" else "Node $nodeId not found"))
+                            }
+                        }
+                        "longPressNode" -> {
+                            val svc = FiveAccessibilityService.instance
+                            val nodeId = args["nodeId"]?.toString()?.trim().orEmpty()
+                            val duration = args["durationMs"]?.toString()?.toLongOrNull() ?: 650L
+                            if (svc == null) {
+                                result.success(mapOf("ok" to false, "message" to "Enable FIVE in Accessibility settings first"))
+                            } else {
+                                val ok = svc.longPressNode(nodeId, duration)
+                                result.success(mapOf("ok" to ok, "message" to if (ok) "Long-pressed $nodeId" else "Could not long-press $nodeId"))
+                            }
+                        }
+                        "typeInNode" -> {
+                            val svc = FiveAccessibilityService.instance
+                            val nodeId = args["nodeId"]?.toString()?.trim().orEmpty()
+                            val text = args["text"]?.toString().orEmpty()
+                            val clearFirst = args["clearFirst"] != false
+                            if (svc == null) {
+                                result.success(mapOf("ok" to false, "message" to "Enable FIVE in Accessibility settings first"))
+                            } else {
+                                val ok = svc.typeInNode(nodeId, text, clearFirst)
+                                result.success(mapOf("ok" to ok, "message" to if (ok) "Typed into $nodeId" else "Could not type into $nodeId"))
+                            }
+                        }
+                        "tapCoords" -> {
+                            val svc = FiveAccessibilityService.instance
+                            val x = args["x"]?.toString()?.toDoubleOrNull()?.toFloat()
+                            val y = args["y"]?.toString()?.toDoubleOrNull()?.toFloat()
+                            if (svc == null || x == null || y == null) {
+                                result.success(mapOf("ok" to false, "message" to "Accessibility off or invalid coordinates"))
+                            } else {
+                                val ok = svc.tapCoords(x, y)
+                                result.success(mapOf("ok" to ok, "message" to if (ok) "Tapped ($x, $y)" else "Tap failed"))
+                            }
+                        }
+                        "swipe" -> {
+                            val svc = FiveAccessibilityService.instance
+                            val dir = args["direction"]?.toString()?.trim().orEmpty()
+                            if (svc == null) {
+                                result.success(mapOf("ok" to false, "message" to "Enable FIVE in Accessibility settings first"))
+                            } else if (dir.isNotEmpty()) {
+                                val ok = svc.swipeDirection(dir)
+                                result.success(mapOf("ok" to ok, "message" to if (ok) "Swiped $dir" else "Swipe failed"))
+                            } else {
+                                val x1 = args["x1"]?.toString()?.toDoubleOrNull()?.toFloat()
+                                val y1 = args["y1"]?.toString()?.toDoubleOrNull()?.toFloat()
+                                val x2 = args["x2"]?.toString()?.toDoubleOrNull()?.toFloat()
+                                val y2 = args["y2"]?.toString()?.toDoubleOrNull()?.toFloat()
+                                val dur = args["durationMs"]?.toString()?.toLongOrNull() ?: 320L
+                                if (x1 == null || y1 == null || x2 == null || y2 == null) {
+                                    result.success(mapOf("ok" to false, "message" to "Invalid swipe coordinates"))
+                                } else {
+                                    val ok = svc.swipe(x1, y1, x2, y2, dur)
+                                    result.success(mapOf("ok" to ok, "message" to if (ok) "Swiped" else "Swipe failed"))
+                                }
+                            }
+                        }
+                        "swipeDirection" -> {
+                            val svc = FiveAccessibilityService.instance
+                            val dir = args["direction"]?.toString()?.trim().orEmpty()
+                            if (svc == null) {
+                                result.success(mapOf("ok" to false, "message" to "Enable FIVE in Accessibility settings first"))
+                            } else {
+                                val ok = svc.swipeDirection(dir)
+                                result.success(mapOf("ok" to ok, "message" to if (ok) "Swiped $dir" else "Swipe failed"))
+                            }
+                        }
                         "readScreen" -> {
                             val svc = FiveAccessibilityService.instance
                             if (svc == null) {
@@ -198,6 +337,16 @@ class MainActivity : FlutterActivity() {
                             } else {
                                 val ok = svc.performNav(action)
                                 result.success(mapOf("ok" to ok, "message" to if (ok) "Done: $action" else "Unknown nav action"))
+                            }
+                        }
+                        "systemAction" -> {
+                            val svc = FiveAccessibilityService.instance
+                            val action = args["action"]?.toString()?.lowercase().orEmpty()
+                            if (svc == null) {
+                                result.success(mapOf("ok" to false, "message" to "Enable FIVE in Accessibility settings first"))
+                            } else {
+                                val ok = svc.performSystemAction(action)
+                                result.success(mapOf("ok" to ok, "message" to if (ok) "Done: $action" else "Action unsupported or failed"))
                             }
                         }
                         "overlayStatus" -> {
