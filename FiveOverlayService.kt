@@ -731,7 +731,7 @@ class FiveOverlayService : Service() {
         try {
             latch.await(2L, TimeUnit.SECONDS)
         } catch (_: Exception) {}
-        return mapToJson(holder[0] ?: emptyMap())
+        return mapToJson(holder[0] ?: emptyMap< String, Any? >())
     }
 
     private fun mapToJson(map: Map< *, * >): JSONObject {
