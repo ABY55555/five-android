@@ -1,6 +1,6 @@
-import android.os.Build
 import android.accessibilityservice.AccessibilityService
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -253,9 +253,8 @@ class FiveAccessibilityService : AccessibilityService() {
         }
         return performGlobalAction(global)
     }
-}
 
-fun disableForPayments() {
+    fun disableForPayments() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             try {
                 disableSelf()
@@ -263,3 +262,4 @@ fun disableForPayments() {
         }
         if (instance == this) instance = null
     }
+}
