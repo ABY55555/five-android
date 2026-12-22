@@ -51,7 +51,7 @@ class FiveAccessibilityService : AccessibilityService() {
         }
 
         collectUiNodes(root, nodes, hashBuilder, maxNodes.coerceIn(10, 160), includeBounds)
-        val screenHash = hashBuilder.toString().hashCode().toUInt().toString(16)
+        val screenHash = Integer.toHexString(hashBuilder.toString().hashCode())
 
         return mapOf(
             "ok" to true,
@@ -62,18 +62,12 @@ class FiveAccessibilityService : AccessibilityService() {
         )
     }
 
-    private fun collectUiNodes(
-        node: AccessibilityNodeInfo?,
-        out: MutableList>,
-        hashBuilder: StringBuilder,
-        maxNodes: Int,
-        includeBounds: Boolean
-    ) {
+    private fun collectUiNodes(node: AccessibilityNodeInfo?, out: MutableList>, hashBuilder: StringBuilder, maxNodes: Int, includeBounds: Boolean) {
         if (node == null || out.size >= maxNodes) return
 
         val rawText = node.text?.toString()?.trim().orEmpty()
         val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
-        val viewId = node.viewIdResourceName?.substringAfterLast("/")?.orEmpty().orEmpty()
+        val viewId = node.viewIdResourceName?.substringAfterLast("/").orEmpty()
         val isPwd = node.isPassword
         val isInteractive = node.isClickable || node.isEditable || node.isScrollable || node.isCheckable
         val hasLabel = rawText.isNotEmpty() || rawDesc.isNotEmpty()
@@ -86,7 +80,7 @@ class FiveAccessibilityService : AccessibilityService() {
                 nodeCache[id] = node
 
                 val safeText = if (isPwd && rawText.isNotEmpty()) "[REDACTED]" else rawText
-                val role = node.className?.toString()?.substringAfterLast(".")?.orEmpty() ?: "View"
+                val role = node.className?.toString()?.substringAfterLast(".") ?: "View"
 
                 val entry = LinkedHashMap<String, Any>()
                 entry["id"] = id
@@ -105,8 +99,7 @@ class FiveAccessibilityService : AccessibilityService() {
                 if (isPwd) entry["isPassword"] = true
 
                 out.add(entry)
-                hashBuilder.append(safeText).append('|').append(rawDesc).append('|')
-                    .append(rect.left).append(',').append(rect.top).append(';')
+                hashBuilder.append(safeText).append('|').append(rawDesc).append('|').append(rect.left).append(',').append(rect.top).append(';')
             }
         }
 
@@ -175,21 +168,15 @@ class FiveAccessibilityService : AccessibilityService() {
         val cx = w * 0.5f
         val cy = h * 0.5f
         return when (direction.lowercase().trim()) {
-            "up" -> swipe(cx, h * 0.78f, cx, h * 0.22f, 280L)       // Next Reel / Scroll down
-            "down" -> swipe(cx, h * 0.25f, cx, h * 0.78f, 280L)     // Prev Reel / Scroll up
-            "left" -> swipe(w * 0.85f, cy, w * 0.15f, cy, 260L)     // Swipe left
-            "right" -> swipe(w * 0.15f, cy, w * 0.85f, cy, 260L)    // Swipe right
+            "up" -> swipe(cx, h * 0.78f, cx, h * 0.22f, 280L)
+            "down" -> swipe(cx, h * 0.25f, cx, h * 0.78f, 280L)
+            "left" -> swipe(w * 0.85f, cy, w * 0.15f, cy, 260L)
+            "right" -> swipe(w * 0.15f, cy, w * 0.85f, cy, 260L)
             else -> false
         }
     }
 
-    private fun dispatchLineGesture(
-        x1: Float,
-        y1: Float,
-        x2: Float,
-        y2: Float,
-        durationMs: Long
-    ): Boolean {
+    private fun dispatchLineGesture(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
         val path = Path().apply {
             moveTo(x1.coerceAtLeast(1f), y1.coerceAtLeast(1f))
@@ -296,11 +283,7 @@ class FiveAccessibilityService : AccessibilityService() {
         return clickNodeOrParent(match)
     }
 
-    private fun findNodeByText(
-        node: AccessibilityNodeInfo?,
-        query: String,
-        exact: Boolean
-    ): AccessibilityNodeInfo? {
+    private fun findNodeByText(node: AccessibilityNodeInfo?, query: String, exact: Boolean): AccessibilityNodeInfo? {
         if (node == null) return null
         val t = node.text?.toString()?.trim()?.lowercase()
         val d = node.contentDescription?.toString()?.trim()?.lowercase()
