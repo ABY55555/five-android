@@ -1,5 +1,3 @@
-package com.aby.five_android
-
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
