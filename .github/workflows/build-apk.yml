@@ -45,6 +45,7 @@ jobs:
               android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
               android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows"
+              android:canPerformGestures="true"
               android:canRetrieveWindowContent="true"
               android:notificationTimeout="100" />
           EOF
@@ -70,6 +71,7 @@ jobs:
               'android.permission.POST_NOTIFICATIONS',
               'android.permission.WAKE_LOCK',
               'android.permission.QUERY_ALL_PACKAGES',
+              'android.permission.WRITE_SETTINGS',
               'com.android.alarm.permission.SET_ALARM',
           ]
           inject = "\n".join(
