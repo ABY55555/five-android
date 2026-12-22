@@ -142,6 +142,10 @@ class FiveAccessibilityService : AccessibilityService() {
         return null
     }
 
+    fun scroll(forward: Boolean): Boolean {
+        return scroll(if (forward) "down" else "up")
+    }
+
     fun scroll(direction: String): Boolean {
         val root = rootInActiveWindow ?: return false
         val scrollable = findScrollableNode(root)
@@ -187,6 +191,10 @@ class FiveAccessibilityService : AccessibilityService() {
             }
             else -> false
         }
+    }
+
+    fun performSystemAction(action: String): Boolean {
+        return performNav(action)
     }
 
     fun systemAction(action: String): Boolean {
