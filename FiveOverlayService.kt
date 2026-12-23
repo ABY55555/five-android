@@ -76,6 +76,7 @@ class FiveOverlayService : Service() {
     private val agentCancelled = AtomicBoolean(false)
     private var pendingConfirmAction: JSONObject? = null
     private var pendingConfirmGoal: String? = null
+    private var lastAgentError: String = "Agent offline"
 
     private val restartRunnable = Runnable {
         if (handsFreeEnabled && isRunning && !isListening) {
@@ -120,7 +121,6 @@ class FiveOverlayService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
-        // Runs ONLY when you swipe FIVE away from Recents (NOT when switching to WhatsApp/YouTube)
         try {
             FiveAccessibilityService.instance?.disableForPayments()
         } catch (_: Exception) {}
@@ -508,7 +508,7 @@ class FiveOverlayService : Service() {
             }
         }
 
-        // 0b. Handle pending safety confirmation from Phase C agent
+        // 0b. Handle pending safety confirmation
         val pending = pendingConfirmAction
         if (pending != null) {
             if (lower == "yes" || lower == "confirm" || lower == "confirm send" || lower == "yes send" || lower == "go ahead" || lower == "do it") {
@@ -532,16 +532,32 @@ class FiveOverlayService : Service() {
             }
         }
 
-        // 1. Fast local Scroll / Navigation
+        // 1. Fast local Gesture Scroll & Swipe (always uses real finger gestures, never gets stuck on horizontal bars)
         when {
-            lower == "scroll down" || lower == "down" -> {
-                val ok = svc?.scroll(true) == true
+            lower.contains("scroll down") || lower.contains("swipe up") ||
+                lower == "down" || lower.contains("next reel") ||
+                lower.contains("next video") || lower == "next" -> {
+                val ok = svc?.swipeDirection("up") == true
                 toast(if (ok) "Scrolled down" else "Enable FIVE in Accessibility")
                 return
             }
-            lower == "scroll up" || lower == "up" -> {
-                val ok = svc?.scroll(false) == true
+            lower.contains("scroll up") || lower.contains("swipe down") ||
+                lower == "up" || lower.contains("previous reel") ||
+                lower.contains("previous video") || lower == "previous" -> {
+                val ok = svc?.swipeDirection("down") == true
                 toast(if (ok) "Scrolled up" else "Enable FIVE in Accessibility")
+                return
+            }
+            lower.contains("scroll left") || lower.contains("swipe left") ||
+                lower.contains("go left") || lower == "left" -> {
+                val ok = svc?.swipeDirection("left") == true
+                toast(if (ok) "Swiped left" else "Enable FIVE in Accessibility")
+                return
+            }
+            lower.contains("scroll right") || lower.contains("swipe right") ||
+                lower.contains("go right") || lower == "right" -> {
+                val ok = svc?.swipeDirection("right") == true
+                toast(if (ok) "Swiped right" else "Enable FIVE in Accessibility")
                 return
             }
             lower == "back" || lower == "go back" -> {
@@ -567,9 +583,18 @@ class FiveOverlayService : Service() {
                 toast(if (!txt.isNullOrBlank()) txt else "Nothing readable on screen")
                 return
             }
+            // Instant Reels shortcut (handles speech mishearing "reels" as "real")
+            lower.contains("reel section") || lower.contains("real section") ||
+                lower.contains("reels section") || lower == "reels" ||
+                lower == "open reels" || lower == "go to reels" ||
+                lower == "open real" || lower == "go to real" -> {
+                val ok = svc?.clickByText("Reels") == true
+                toast(if (ok) "Opened Reels" else "Couldn't find Reels tab")
+                return
+            }
         }
 
-        // 2. Simple one-step YouTube search (skip for multi-step like "and play the second video")
+        // 2. Simple one-step YouTube search
         if ((lower.startsWith("search youtube") || lower.startsWith("youtube search")) &&
             !lower.contains(" and ") && !lower.contains(" then ") && !lower.contains(" play ")
         ) {
@@ -596,20 +621,20 @@ class FiveOverlayService : Service() {
             }
         }
 
-        // 4. Explicit Send (safety: only when user explicitly asks to send)
+        // 4. Explicit Send
         if (lower == "tap send" || lower == "send message" || lower == "confirm send") {
             val ok = svc?.clickSendButton() == true
             toast(if (ok) "Sent" else "Send button not found")
             return
         }
 
-        // 5. Simple single-step Open app / Tap text (skip for multi-step natural language)
+        // 5. Simple single-step Open app / Tap text
         if ((lower.startsWith("open ") || lower.startsWith("tap ") || lower.startsWith("click ")) &&
             !lower.contains(" and ") && !lower.contains(" then ") && !lower.contains(",")
         ) {
             val cleaned = raw
                 .replace(Regex("^(open|tap|click)\\s+(the\\s+)?", RegexOption.IGNORE_CASE), "")
-                .replace(Regex("\\s+chat$", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("\\s+(chat|section|tab)$", RegexOption.IGNORE_CASE), "")
                 .trim()
 
             if (svc != null && svc.clickByText(cleaned)) {
@@ -622,7 +647,7 @@ class FiveOverlayService : Service() {
             }
         }
 
-        // 6. Phase C: Universal AI Agent Loop for ANY natural-language / multi-step command
+        // 6. Phase C: Universal AI Agent Loop
         runUniversalAgentTask(raw)
     }
 
@@ -667,7 +692,7 @@ class FiveOverlayService : Service() {
 
                     val stepJson = requestAgentStep(goal, step, history, uiTree)
                     if (stepJson == null) {
-                        toast("Agent offline — try again")
+                        toast(lastAgentError)
                         break
                     }
 
@@ -774,8 +799,8 @@ class FiveOverlayService : Service() {
 
             conn = (URL(AGENT_ENDPOINT).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 15000
-                readTimeout = 20000
+                connectTimeout = 8000
+                readTimeout = 10000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 setRequestProperty("Accept", "application/json")
@@ -788,9 +813,21 @@ class FiveOverlayService : Service() {
 
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
-            if (code !in 200..299 || body.isBlank()) null else JSONObject(body)
-        } catch (_: Exception) {
+            val body = if (stream != null) {
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+            } else ""
+
+            if (code !in 200..299) {
+                lastAgentError = "Agent HTTP $code"
+                return null
+            }
+            if (!body.trimStart().startsWith("{")) {
+                lastAgentError = "Agent returned non-JSON"
+                return null
+            }
+            JSONObject(body)
+        } catch (e: Exception) {
+            lastAgentError = "Agent: ${e.javaClass.simpleName}"
             null
         } finally {
             conn?.disconnect()
@@ -854,7 +891,13 @@ class FiveOverlayService : Service() {
             }
             "scroll" -> {
                 val dir = args.optString("direction", "down").lowercase()
-                if (svc.scroll(dir != "up")) "Scrolled $dir" else "Scroll failed"
+                val swipeDir = when (dir) {
+                    "up" -> "down"
+                    "left" -> "left"
+                    "right" -> "right"
+                    else -> "up"
+                }
+                if (svc.swipeDirection(swipeDir)) "Scrolled $dir" else "Scroll failed"
             }
             "nav", "performnav", "perform_nav", "systemaction", "system_action", "performsystemaction" -> {
                 val nav = args.optString("action", args.optString("nav", "")).trim()
