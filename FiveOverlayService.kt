@@ -36,11 +36,6 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -54,7 +49,6 @@ class FiveOverlayService : Service() {
         const val ACTION_STOP = "com.aby.five_android.OVERLAY_STOP"
         private const val CHANNEL_ID = "five_background_channel"
         private const val NOTIF_ID = 5001
-        private const val AGENT_ENDPOINT = "https://project-five.ai.studio/api/agent-step"
         private const val MAX_AGENT_STEPS = 10
 
         @Volatile
@@ -76,7 +70,6 @@ class FiveOverlayService : Service() {
     private val agentCancelled = AtomicBoolean(false)
     private var pendingConfirmAction: JSONObject? = null
     private var pendingConfirmGoal: String? = null
-    private var lastAgentError: String = "Agent offline"
 
     private val restartRunnable = Runnable {
         if (handsFreeEnabled && isRunning && !isListening) {
@@ -110,7 +103,7 @@ class FiveOverlayService : Service() {
         super.onDestroy()
         isRunning = false
         handsFreeEnabled = false
-        agentCancelled.set(true)
+        cancelActiveAgent()
         agentExecutor.shutdownNow()
         mainHandler.removeCallbacks(restartRunnable)
         stopListeningInternal()
@@ -128,6 +121,15 @@ class FiveOverlayService : Service() {
             stopService(Intent(this, FiveScreenCaptureService::class.java))
         } catch (_: Exception) {}
         stopSelf()
+    }
+
+    private fun cancelActiveAgent() {
+        agentCancelled.set(true)
+        pendingConfirmAction = null
+        pendingConfirmGoal = null
+        try {
+            FiveApiClient.cancelActiveRequest()
+        } catch (_: Exception) {}
     }
 
     private fun canDrawOverlays(): Boolean {
@@ -311,8 +313,8 @@ class FiveOverlayService : Service() {
                 }
                 MotionEvent.ACTION_UP -> {
                     if (!moved) {
-                        if (agentRunning.get()) {
-                            agentCancelled.set(true)
+                        if (agentRunning.get() || FiveApiClient.isRequestInFlight()) {
+                            cancelActiveAgent()
                             toast("Task cancelled")
                         } else {
                             toggleHandsFree()
@@ -325,7 +327,7 @@ class FiveOverlayService : Service() {
         }
 
         container.setOnLongClickListener {
-            agentCancelled.set(true)
+            cancelActiveAgent()
             disableHandsFree(showToast = false)
             val openIntent = Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -489,20 +491,18 @@ class FiveOverlayService : Service() {
     }
 
     private fun executeSpokenCommand(raw: String) {
-        val lower = raw.lowercase().trim()
+        val lower = FiveSpeechMatcher.normalizeTranscript(raw)
         val svc = FiveAccessibilityService.instance
 
         // 0. Voice pause / cancel
         if (lower == "stop listening" || lower == "pause listening" || lower == "go to sleep" || lower == "sleep") {
-            agentCancelled.set(true)
+            cancelActiveAgent()
             disableHandsFree(showToast = true)
             return
         }
-        if (lower == "stop task" || lower == "cancel task" || lower == "stop" || lower == "cancel") {
-            if (agentRunning.get() || pendingConfirmAction != null) {
-                agentCancelled.set(true)
-                pendingConfirmAction = null
-                pendingConfirmGoal = null
+        if (lower == "stop task" || lower == "cancel task" || lower == "stop" || lower == "cancel" || lower == "five stop") {
+            if (agentRunning.get() || pendingConfirmAction != null || FiveApiClient.isRequestInFlight()) {
+                cancelActiveAgent()
                 toast("Cancelled")
                 return
             }
@@ -524,7 +524,7 @@ class FiveOverlayService : Service() {
                 }
                 return
             }
-            if (lower == "no" || lower == "don't" || lower == "nope" || lower == "abort") {
+            if (lower == "no" || lower == "dont" || lower == "nope" || lower == "abort") {
                 pendingConfirmAction = null
                 pendingConfirmGoal = null
                 toast("Action cancelled")
@@ -532,7 +532,65 @@ class FiveOverlayService : Service() {
             }
         }
 
-        // 1. Fast local Gesture Scroll & Swipe (always uses real finger gestures, never gets stuck on horizontal bars)
+        // 0c. Check FiveSpeechMatcher high-confidence instant shortcuts
+        val matched = FiveSpeechMatcher.matchLocalShortcut(raw)
+        if (!matched.needsAiFallback && matched.command != null) {
+            when (matched.command) {
+                "CANCEL_AGENT" -> {
+                    cancelActiveAgent()
+                    toast("Cancelled")
+                    return
+                }
+                "OPEN_REELS" -> {
+                    val ok = svc?.clickByText("Reels") == true
+                    toast(if (ok) "Opened Reels" else "Couldn't find Reels tab")
+                    return
+                }
+                "SWIPE_DOWN_FEED" -> {
+                    val ok = svc?.swipeDirection("up") == true
+                    toast(if (ok) "Scrolled down" else "Enable FIVE in Accessibility")
+                    return
+                }
+                "SWIPE_UP_FEED" -> {
+                    val ok = svc?.swipeDirection("down") == true
+                    toast(if (ok) "Scrolled up" else "Enable FIVE in Accessibility")
+                    return
+                }
+                "HOME" -> {
+                    val ok = svc?.performNav("home") == true
+                    toast(if (ok) "Home" else "Enable FIVE in Accessibility")
+                    return
+                }
+                "BACK" -> {
+                    val ok = svc?.performNav("back") == true
+                    toast(if (ok) "Back" else "Enable FIVE in Accessibility")
+                    return
+                }
+                "OPEN_APP" -> {
+                    val pkg = matched.targetAppAlias
+                    if (!pkg.isNullOrBlank()) {
+                        val sec = FiveSecurityGuard.evaluate("openApp", pkg, raw)
+                        if (sec.decision == SecurityDecision.HARD_BLOCK) {
+                            toast(sec.reason)
+                            return
+                        }
+                        if (pkg != "camera") {
+                            try {
+                                val launch = packageManager.getLaunchIntentForPackage(pkg)
+                                if (launch != null) {
+                                    launch.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                    startActivity(launch)
+                                    toast("Opening app")
+                                    return
+                                }
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1. Additional fast local Gesture Scroll & Swipe
         when {
             lower.contains("scroll down") || lower.contains("swipe up") ||
                 lower == "down" || lower.contains("next reel") ||
@@ -560,16 +618,6 @@ class FiveOverlayService : Service() {
                 toast(if (ok) "Swiped right" else "Enable FIVE in Accessibility")
                 return
             }
-            lower == "back" || lower == "go back" -> {
-                val ok = svc?.performNav("back") == true
-                toast(if (ok) "Back" else "Enable FIVE in Accessibility")
-                return
-            }
-            lower == "home" || lower == "go home" -> {
-                val ok = svc?.performNav("home") == true
-                toast(if (ok) "Home" else "Enable FIVE in Accessibility")
-                return
-            }
             lower == "recents" || lower == "recent apps" -> {
                 svc?.performNav("recents")
                 return
@@ -581,15 +629,6 @@ class FiveOverlayService : Service() {
             lower == "read screen" -> {
                 val txt = svc?.readScreenText()?.take(80)?.replace("\n", " | ")
                 toast(if (!txt.isNullOrBlank()) txt else "Nothing readable on screen")
-                return
-            }
-            // Instant Reels shortcut (handles speech mishearing "reels" as "real")
-            lower.contains("reel section") || lower.contains("real section") ||
-                lower.contains("reels section") || lower == "reels" ||
-                lower == "open reels" || lower == "go to reels" ||
-                lower == "open real" || lower == "go to real" -> {
-                val ok = svc?.clickByText("Reels") == true
-                toast(if (ok) "Opened Reels" else "Couldn't find Reels tab")
                 return
             }
         }
@@ -610,18 +649,23 @@ class FiveOverlayService : Service() {
             }
         }
 
-        // 3. Explicit Type
+        // 3. Explicit Type (gated by FiveSecurityGuard)
         val typePrefixes = listOf("type ", "write ")
         for (p in typePrefixes) {
-            if (lower.startsWith(p) && !lower.contains(" and ")) {
-                val text = raw.substring(p.length).trim()
+            if (raw.lowercase().trim().startsWith(p) && !lower.contains(" and ")) {
+                val text = raw.trim().substring(p.length).trim()
+                val sec = FiveSecurityGuard.evaluate("typeText", null, raw, text)
+                if (sec.decision == SecurityDecision.HARD_BLOCK) {
+                    toast(sec.reason)
+                    return
+                }
                 val ok = svc?.typeTextIntoFocusedOrInput(text) == true
                 toast(if (ok) "Typed: $text" else "No text box found")
                 return
             }
         }
 
-        // 4. Explicit Send
+        // 4. Explicit Send (gated by confirmation)
         if (lower == "tap send" || lower == "send message" || lower == "confirm send") {
             val ok = svc?.clickSendButton() == true
             toast(if (ok) "Sent" else "Send button not found")
@@ -658,6 +702,11 @@ class FiveOverlayService : Service() {
             toast("Enable FIVE in Accessibility first")
             return
         }
+        val goalSecurity = FiveSecurityGuard.evaluate("agentGoal", null, goal)
+        if (goalSecurity.decision == SecurityDecision.HARD_BLOCK) {
+            toast(goalSecurity.reason)
+            return
+        }
         if (agentRunning.get()) {
             toast("Task already running — say 'stop' first")
             return
@@ -669,7 +718,7 @@ class FiveOverlayService : Service() {
         toast("Working: $goal")
 
         agentExecutor.execute {
-            val history = ArrayList< String >()
+            val history = ArrayList<String>()
             var lastHash = ""
             var repeatHashCount = 0
 
@@ -678,11 +727,17 @@ class FiveOverlayService : Service() {
                     if (agentCancelled.get() || !isRunning) break
 
                     val uiTree = captureUiTreeJson()
+                    val currentPkg = uiTree.optString("packageName", "")
+                    if (FiveSecurityGuard.isProtectedBankingPackage(currentPkg)) {
+                        toast("Blocked on protected banking/payment app.")
+                        break
+                    }
+
                     val currentHash = uiTree.optString("treeHash", "")
                     if (currentHash.isNotEmpty() && currentHash == lastHash) {
                         repeatHashCount++
-                        if (repeatHashCount >= 3) {
-                            toast("Screen didn't change — stopped")
+                        if (repeatHashCount >= 2) {
+                            toast("Screen didn't change — stopped safely")
                             break
                         }
                     } else {
@@ -690,21 +745,33 @@ class FiveOverlayService : Service() {
                         repeatHashCount = 0
                     }
 
-                    val stepJson = requestAgentStep(goal, step, history, uiTree)
-                    if (stepJson == null) {
-                        toast(lastAgentError)
-                        break
+                    val payload = JSONObject().apply {
+                        put("goal", goal)
+                        put("step", step)
+                        put("history", JSONArray(history))
+                        put("uiTree", uiTree)
+                    }
+
+                    val apiResult = FiveApiClient.postAgentStep(payload, isSensitiveAction = false)
+                    val stepJson = when (apiResult) {
+                        is AgentApiResult.Success -> apiResult.json
+                        is AgentApiResult.Cancelled -> {
+                            toast("Task cancelled")
+                            break
+                        }
+                        is AgentApiResult.Error -> {
+                            toast("${apiResult.kind}: ${apiResult.message}")
+                            break
+                        }
                     }
 
                     val actionObj = stepJson.optJSONObject("step") ?: stepJson
                     val action = actionObj.optString("action", actionObj.optString("type", "")).trim()
                     val reason = actionObj.optString("reason", actionObj.optString("message", ""))
-                    val requiresConfirm = actionObj.optBoolean("requiresConfirm", false) ||
-                        action.equals("askConfirm", ignoreCase = true) ||
-                        action.equals("confirm", ignoreCase = true)
+                    val argsObj = actionObj.optJSONObject("args") ?: actionObj
 
                     if (action.isEmpty() || action.equals("done", ignoreCase = true) || action.equals("finish", ignoreCase = true)) {
-                        toast(if (reason.isNotBlank()) reason else "Done")
+                        toast(if (reason.isNotBlank()) reason else "Task completed")
                         break
                     }
 
@@ -713,10 +780,27 @@ class FiveOverlayService : Service() {
                         break
                     }
 
+                    // Centralized Security Engine check
+                    val secCheck = FiveSecurityGuard.evaluate(
+                        actionType = action,
+                        targetPackage = currentPkg,
+                        spokenOrGoalText = "$goal $reason",
+                        nodeTextOrDesc = argsObj.optString("text", "")
+                    )
+                    if (secCheck.decision == SecurityDecision.HARD_BLOCK) {
+                        toast(secCheck.reason)
+                        break
+                    }
+
+                    val requiresConfirm = actionObj.optBoolean("requiresConfirm", false) ||
+                        action.equals("askConfirm", ignoreCase = true) ||
+                        action.equals("confirm", ignoreCase = true) ||
+                        secCheck.decision == SecurityDecision.REQUIRE_CONFIRMATION
+
                     if (requiresConfirm) {
                         pendingConfirmAction = actionObj
                         pendingConfirmGoal = goal
-                        val prompt = if (reason.isNotBlank()) reason else "Confirm action?"
+                        val prompt = if (reason.isNotBlank()) reason else secCheck.reason
                         toast("$prompt (say yes or no)")
                         break
                     }
@@ -742,7 +826,7 @@ class FiveOverlayService : Service() {
 
     private fun captureUiTreeJson(): JSONObject {
         val svc = FiveAccessibilityService.instance ?: return JSONObject()
-        val holder = arrayOfNulls< Map< String, Any? > >(1)
+        val holder = arrayOfNulls>(1)
         val latch = CountDownLatch(1)
         mainHandler.post {
             try {
@@ -756,82 +840,35 @@ class FiveOverlayService : Service() {
         try {
             latch.await(2L, TimeUnit.SECONDS)
         } catch (_: Exception) {}
-        return mapToJson(holder[0] ?: emptyMap< String, Any? >())
+        return mapToJson(holder[0] ?: emptyMap<String, Any?>())
     }
 
-    private fun mapToJson(map: Map< *, * >): JSONObject {
+    private fun mapToJson(map: Map<*, *>): JSONObject {
         val obj = JSONObject()
         for ((k, v) in map) {
             if (k == null) continue
             val key = k.toString()
             when (v) {
                 null -> obj.put(key, JSONObject.NULL)
-                is Map< *, * > -> obj.put(key, mapToJson(v))
-                is List< * > -> obj.put(key, listToJson(v))
+                is Map<*, *> -> obj.put(key, mapToJson(v))
+                is List<*> -> obj.put(key, listToJson(v))
                 else -> obj.put(key, v)
             }
         }
         return obj
     }
 
-    private fun listToJson(list: List< * >): JSONArray {
+    private fun listToJson(list: List<*>): JSONArray {
         val arr = JSONArray()
         for (item in list) {
             when (item) {
                 null -> arr.put(JSONObject.NULL)
-                is Map< *, * > -> arr.put(mapToJson(item))
-                is List< * > -> arr.put(listToJson(item))
+                is Map<*, *> -> arr.put(mapToJson(item))
+                is List<*> -> arr.put(listToJson(item))
                 else -> arr.put(item)
             }
         }
         return arr
-    }
-
-    private fun requestAgentStep(goal: String, step: Int, history: List< String >, uiTree: JSONObject): JSONObject? {
-        var conn: HttpURLConnection? = null
-        return try {
-            val payload = JSONObject().apply {
-                put("goal", goal)
-                put("step", step)
-                put("history", JSONArray(history))
-                put("uiTree", uiTree)
-            }
-
-            conn = (URL(AGENT_ENDPOINT).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 8000
-                readTimeout = 10000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                setRequestProperty("Accept", "application/json")
-            }
-
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(payload.toString())
-                writer.flush()
-            }
-
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = if (stream != null) {
-                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
-            } else ""
-
-            if (code !in 200..299) {
-                lastAgentError = "Agent HTTP $code"
-                return null
-            }
-            if (!body.trimStart().startsWith("{")) {
-                lastAgentError = "Agent returned non-JSON"
-                return null
-            }
-            JSONObject(body)
-        } catch (e: Exception) {
-            lastAgentError = "Agent: ${e.javaClass.simpleName}"
-            null
-        } finally {
-            conn?.disconnect()
-        }
     }
 
     private fun executeAgentAction(obj: JSONObject): String {
