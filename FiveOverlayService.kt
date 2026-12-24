@@ -40,6 +40,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 class FiveOverlayService : Service() {
@@ -665,7 +666,7 @@ class FiveOverlayService : Service() {
             }
         }
 
-        // 4. Explicit Send (gated by confirmation)
+        // 4. Explicit Send
         if (lower == "tap send" || lower == "send message" || lower == "confirm send") {
             val ok = svc?.clickSendButton() == true
             toast(if (ok) "Sent" else "Send button not found")
@@ -826,13 +827,13 @@ class FiveOverlayService : Service() {
 
     private fun captureUiTreeJson(): JSONObject {
         val svc = FiveAccessibilityService.instance ?: return JSONObject()
-        val holder = arrayOfNulls>(1)
+        val holder = AtomicReference?>(null)
         val latch = CountDownLatch(1)
         mainHandler.post {
             try {
-                holder[0] = svc.getUiTree(80, true)
+                holder.set(svc.getUiTree(80, true))
             } catch (_: Exception) {
-                holder[0] = null
+                holder.set(null)
             } finally {
                 latch.countDown()
             }
@@ -840,7 +841,8 @@ class FiveOverlayService : Service() {
         try {
             latch.await(2L, TimeUnit.SECONDS)
         } catch (_: Exception) {}
-        return mapToJson(holder[0] ?: emptyMap<String, Any?>())
+        val treeMap = holder.get() ?: emptyMap()
+        return mapToJson(treeMap)
     }
 
     private fun mapToJson(map: Map<*, *>): JSONObject {
