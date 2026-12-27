@@ -40,7 +40,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 class FiveOverlayService : Service() {
@@ -571,7 +570,7 @@ class FiveOverlayService : Service() {
                     val pkg = matched.targetAppAlias
                     if (!pkg.isNullOrBlank()) {
                         val sec = FiveSecurityGuard.evaluate("openApp", pkg, raw)
-                        if (sec.decision == SecurityDecision.HARD_BLOCK) {
+                        if (sec.decision.name == "HARD_BLOCK") {
                             toast(sec.reason)
                             return
                         }
@@ -656,7 +655,7 @@ class FiveOverlayService : Service() {
             if (raw.lowercase().trim().startsWith(p) && !lower.contains(" and ")) {
                 val text = raw.trim().substring(p.length).trim()
                 val sec = FiveSecurityGuard.evaluate("typeText", null, raw, text)
-                if (sec.decision == SecurityDecision.HARD_BLOCK) {
+                if (sec.decision.name == "HARD_BLOCK") {
                     toast(sec.reason)
                     return
                 }
@@ -704,7 +703,7 @@ class FiveOverlayService : Service() {
             return
         }
         val goalSecurity = FiveSecurityGuard.evaluate("agentGoal", null, goal)
-        if (goalSecurity.decision == SecurityDecision.HARD_BLOCK) {
+        if (goalSecurity.decision.name == "HARD_BLOCK") {
             toast(goalSecurity.reason)
             return
         }
@@ -788,7 +787,7 @@ class FiveOverlayService : Service() {
                         spokenOrGoalText = "$goal $reason",
                         nodeTextOrDesc = argsObj.optString("text", "")
                     )
-                    if (secCheck.decision == SecurityDecision.HARD_BLOCK) {
+                    if (secCheck.decision.name == "HARD_BLOCK") {
                         toast(secCheck.reason)
                         break
                     }
@@ -796,7 +795,7 @@ class FiveOverlayService : Service() {
                     val requiresConfirm = actionObj.optBoolean("requiresConfirm", false) ||
                         action.equals("askConfirm", ignoreCase = true) ||
                         action.equals("confirm", ignoreCase = true) ||
-                        secCheck.decision == SecurityDecision.REQUIRE_CONFIRMATION
+                        secCheck.decision.name == "REQUIRE_CONFIRMATION"
 
                     if (requiresConfirm) {
                         pendingConfirmAction = actionObj
@@ -827,13 +826,13 @@ class FiveOverlayService : Service() {
 
     private fun captureUiTreeJson(): JSONObject {
         val svc = FiveAccessibilityService.instance ?: return JSONObject()
-        val holder = AtomicReference?>(null)
+        var treeMap: Map<*, *>? = null
         val latch = CountDownLatch(1)
         mainHandler.post {
             try {
-                holder.set(svc.getUiTree(80, true))
+                treeMap = svc.getUiTree(80, true)
             } catch (_: Exception) {
-                holder.set(null)
+                treeMap = null
             } finally {
                 latch.countDown()
             }
@@ -841,8 +840,7 @@ class FiveOverlayService : Service() {
         try {
             latch.await(2L, TimeUnit.SECONDS)
         } catch (_: Exception) {}
-        val treeMap = holder.get() ?: emptyMap()
-        return mapToJson(treeMap)
+        return mapToJson(treeMap ?: emptyMap<String, Any?>())
     }
 
     private fun mapToJson(map: Map<*, *>): JSONObject {
