@@ -33,14 +33,17 @@ jobs:
 
           PKG_DIR="android/app/src/main/kotlin/com/aby/five_android"
           mkdir -p "$PKG_DIR"
-          { echo "package com.aby.five_android"; echo ""; cat ../MainActivity.kt; } > "$PKG_DIR/MainActivity.kt"
-          { echo "package com.aby.five_android"; echo ""; cat ../FiveAccessibilityService.kt; } > "$PKG_DIR/FiveAccessibilityService.kt"
-          { echo "package com.aby.five_android"; echo ""; cat ../FiveOverlayService.kt; } > "$PKG_DIR/FiveOverlayService.kt"
-          { echo "package com.aby.five_android"; echo ""; cat ../FiveScreenCaptureService.kt; } > "$PKG_DIR/FiveScreenCaptureService.kt"
-          { echo "package com.aby.five_android"; echo ""; cat ../FiveApiClient.kt; } > "$PKG_DIR/FiveApiClient.kt"
-          { echo "package com.aby.five_android"; echo ""; cat ../FiveSecurityGuard.kt; } > "$PKG_DIR/FiveSecurityGuard.kt"
-          { echo "package com.aby.five_android"; echo ""; cat ../FivePrivacyFilter.kt; } > "$PKG_DIR/FivePrivacyFilter.kt"
-          { echo "package com.aby.five_android"; echo ""; cat ../FiveSpeechMatcher.kt; } > "$PKG_DIR/FiveSpeechMatcher.kt"
+          for f in MainActivity.kt FiveAccessibilityService.kt FiveOverlayService.kt FiveScreenCaptureService.kt FiveApiClient.kt FiveSecurityGuard.kt FivePrivacyFilter.kt FiveSpeechMatcher.kt; do
+            if [ -f "../$f" ]; then
+              SRC="../$f"
+            elif [ -f "../android/app/src/main/kotlin/com/aby/five_android/$f" ]; then
+              SRC="../android/app/src/main/kotlin/com/aby/five_android/$f"
+            else
+              echo "ERROR: Missing $f"
+              exit 1
+            fi
+            { echo "package com.aby.five_android"; echo ""; cat "$SRC"; } > "$PKG_DIR/$f"
+          done
 
           mkdir -p android/app/src/main/res/xml
           cat << 'EOF' > android/app/src/main/res/xml/accessibility_service_config.xml
