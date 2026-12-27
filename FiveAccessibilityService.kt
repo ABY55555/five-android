@@ -9,7 +9,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 
 class FiveAccessibilityService : AccessibilityService() {
 
-    private val nodeCache = HashMap< String, AccessibilityNodeInfo >()
+    private val nodeCache = HashMap<String, AccessibilityNodeInfo>()
 
     companion object {
         @Volatile
@@ -54,20 +54,19 @@ class FiveAccessibilityService : AccessibilityService() {
 
     fun readScreenText(maxNodes: Int = 80): String {
         val root = rootInActiveWindow ?: return ""
-        val lines = ArrayList< String >()
+        val lines = ArrayList<String>()
         collectText(root, lines, maxNodes)
         return lines.joinToString("\n")
     }
 
-    private fun collectText(node: AccessibilityNodeInfo?, out: MutableList< String >, maxNodes: Int) {
+    private fun collectText(node: AccessibilityNodeInfo?, out: MutableList<String>, maxNodes: Int) {
         if (node == null || out.size >= maxNodes) return
-        if (!node.isPassword) {
-            val text = node.text?.toString()?.trim().orEmpty()
-            val desc = node.contentDescription?.toString()?.trim().orEmpty()
-            when {
-                text.isNotEmpty() -> out.add(text)
-                desc.isNotEmpty() -> out.add(desc)
-            }
+        val (safeText, safeDesc) = FivePrivacyFilter.sanitizeNodeText(node)
+        val text = safeText.trim()
+        val desc = safeDesc.trim()
+        when {
+            text.isNotEmpty() && !text.startsWith("[REDACTED") -> out.add(text)
+            desc.isNotEmpty() && !desc.startsWith("[REDACTED") -> out.add(desc)
         }
         for (i in 0 until node.childCount) {
             if (out.size >= maxNodes) break
@@ -121,6 +120,7 @@ class FiveAccessibilityService : AccessibilityService() {
         val target = findEditableNode(root, preferFocused = true)
             ?: findEditableNode(root, preferFocused = false)
             ?: return false
+        if (target.isPassword) return false
         target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         val args = Bundle()
         args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
@@ -204,14 +204,14 @@ class FiveAccessibilityService : AccessibilityService() {
     fun clickNthItem(index: Int): Boolean {
         if (index <= 0) return false
         val root = rootInActiveWindow ?: return false
-        val items = ArrayList< AccessibilityNodeInfo >()
+        val items = ArrayList<AccessibilityNodeInfo>()
         collectClickableItems(root, items)
         if (index > items.size) return false
         val target = items[index - 1]
         return target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
     }
 
-    private fun collectClickableItems(node: AccessibilityNodeInfo?, out: MutableList< AccessibilityNodeInfo >) {
+    private fun collectClickableItems(node: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>) {
         if (node == null || out.size >= 40) return
         val rect = Rect()
         node.getBoundsInScreen(rect)
@@ -245,10 +245,10 @@ class FiveAccessibilityService : AccessibilityService() {
 
     // ---------- Phase B: Universal UI Tree & Gesture Agent ----------
 
-    fun getUiTree(maxNodes: Int = 80, includeBounds: Boolean = true): Map< String, Any? > {
+    fun getUiTree(maxNodes: Int = 80, includeBounds: Boolean = true): Map<String, Any?> {
         val root = rootInActiveWindow
         nodeCache.clear()
-        val nodes = ArrayList< Map< String, Any? > >()
+        val nodes = ArrayList>()
         val hashBuilder = StringBuilder()
 
         if (root != null) {
@@ -258,7 +258,7 @@ class FiveAccessibilityService : AccessibilityService() {
         }
 
         val treeHash = Integer.toHexString(hashBuilder.toString().hashCode())
-        val result = HashMap< String, Any? >()
+        val result = HashMap<String, Any?>()
         result["packageName"] = root?.packageName?.toString().orEmpty()
         result["treeHash"] = treeHash
         result["nodeCount"] = nodes.size
@@ -267,13 +267,19 @@ class FiveAccessibilityService : AccessibilityService() {
         return result
     }
 
-    private fun collectUiNodes(node: AccessibilityNodeInfo?, out: MutableList< Map< String, Any? > >, hashBuilder: StringBuilder, maxNodes: Int, includeBounds: Boolean) {
+    private fun collectUiNodes(
+        node: AccessibilityNodeInfo?,
+        out: MutableList>,
+        hashBuilder: StringBuilder,
+        maxNodes: Int,
+        includeBounds: Boolean
+    ) {
         if (node == null || out.size >= maxNodes) return
         if (!node.isVisibleToUser) return
 
-        val rawText = node.text?.toString()?.trim().orEmpty()
-        val text = if (node.isPassword) "[REDACTED]" else rawText
-        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        val (safeText, safeDesc) = FivePrivacyFilter.sanitizeNodeText(node)
+        val text = safeText.trim()
+        val desc = safeDesc.trim()
         val viewId = node.viewIdResourceName?.trim().orEmpty()
         val cls = node.className?.toString()?.substringAfterLast('.') ?: ""
 
@@ -284,7 +290,7 @@ class FiveAccessibilityService : AccessibilityService() {
             val nodeId = "n${out.size + 1}"
             nodeCache[nodeId] = node
 
-            val entry = HashMap< String, Any? >()
+            val entry = HashMap<String, Any?>()
             entry["nodeId"] = nodeId
             entry["class"] = cls
             if (text.isNotEmpty()) entry["text"] = text
@@ -303,7 +309,7 @@ class FiveAccessibilityService : AccessibilityService() {
             if (includeBounds) {
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
-                val bounds = HashMap< String, Int >()
+                val bounds = HashMap<String, Int>()
                 bounds["left"] = rect.left
                 bounds["top"] = rect.top
                 bounds["right"] = rect.right
@@ -325,6 +331,7 @@ class FiveAccessibilityService : AccessibilityService() {
 
     fun tapNode(nodeId: String): Boolean {
         val node = nodeCache[nodeId] ?: return false
+        if (!node.refresh() || !node.isVisibleToUser || !node.isEnabled) return false
         val clickable = findClickableAncestor(node) ?: node
         if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -339,6 +346,7 @@ class FiveAccessibilityService : AccessibilityService() {
 
     fun longPressNode(nodeId: String, durationMs: Long = 700L): Boolean {
         val node = nodeCache[nodeId] ?: return false
+        if (!node.refresh() || !node.isVisibleToUser || !node.isEnabled) return false
         if (node.isLongClickable && node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
             return true
         }
@@ -354,6 +362,8 @@ class FiveAccessibilityService : AccessibilityService() {
 
     fun typeInNode(nodeId: String, text: String, clearFirst: Boolean = true): Boolean {
         val node = nodeCache[nodeId] ?: return false
+        if (!node.refresh() || !node.isVisibleToUser || !node.isEnabled) return false
+        if (node.isPassword) return false
         node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         if (clearFirst) {
             val clearArgs = Bundle()
