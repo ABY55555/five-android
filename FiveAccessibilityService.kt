@@ -9,7 +9,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 
 class FiveAccessibilityService : AccessibilityService() {
 
-    private val nodeCache = HashMap<String, AccessibilityNodeInfo>()
+    private val nodeCache = HashMap< String, AccessibilityNodeInfo >()
 
     companion object {
         @Volatile
@@ -54,12 +54,12 @@ class FiveAccessibilityService : AccessibilityService() {
 
     fun readScreenText(maxNodes: Int = 80): String {
         val root = rootInActiveWindow ?: return ""
-        val lines = ArrayList<String>()
+        val lines = ArrayList< String >()
         collectText(root, lines, maxNodes)
         return lines.joinToString("\n")
     }
 
-    private fun collectText(node: AccessibilityNodeInfo?, out: MutableList<String>, maxNodes: Int) {
+    private fun collectText(node: AccessibilityNodeInfo?, out: MutableList< String >, maxNodes: Int) {
         if (node == null || out.size >= maxNodes) return
         val (safeText, safeDesc) = FivePrivacyFilter.sanitizeNodeText(node)
         val text = safeText.trim()
@@ -204,14 +204,14 @@ class FiveAccessibilityService : AccessibilityService() {
     fun clickNthItem(index: Int): Boolean {
         if (index <= 0) return false
         val root = rootInActiveWindow ?: return false
-        val items = ArrayList<AccessibilityNodeInfo>()
+        val items = ArrayList< AccessibilityNodeInfo >()
         collectClickableItems(root, items)
         if (index > items.size) return false
         val target = items[index - 1]
         return target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
     }
 
-    private fun collectClickableItems(node: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>) {
+    private fun collectClickableItems(node: AccessibilityNodeInfo?, out: MutableList< AccessibilityNodeInfo >) {
         if (node == null || out.size >= 40) return
         val rect = Rect()
         node.getBoundsInScreen(rect)
@@ -245,10 +245,10 @@ class FiveAccessibilityService : AccessibilityService() {
 
     // ---------- Phase B: Universal UI Tree & Gesture Agent ----------
 
-    fun getUiTree(maxNodes: Int = 80, includeBounds: Boolean = true): Map<String, Any?> {
+    fun getUiTree(maxNodes: Int = 80, includeBounds: Boolean = true): Map< String, Any? > {
         val root = rootInActiveWindow
         nodeCache.clear()
-        val nodes = ArrayList>()
+        val nodes = ArrayList< Map< String, Any? > >()
         val hashBuilder = StringBuilder()
 
         if (root != null) {
@@ -258,7 +258,7 @@ class FiveAccessibilityService : AccessibilityService() {
         }
 
         val treeHash = Integer.toHexString(hashBuilder.toString().hashCode())
-        val result = HashMap<String, Any?>()
+        val result = HashMap< String, Any? >()
         result["packageName"] = root?.packageName?.toString().orEmpty()
         result["treeHash"] = treeHash
         result["nodeCount"] = nodes.size
@@ -267,13 +267,7 @@ class FiveAccessibilityService : AccessibilityService() {
         return result
     }
 
-    private fun collectUiNodes(
-        node: AccessibilityNodeInfo?,
-        out: MutableList>,
-        hashBuilder: StringBuilder,
-        maxNodes: Int,
-        includeBounds: Boolean
-    ) {
+    private fun collectUiNodes(node: AccessibilityNodeInfo?, out: MutableList< Map< String, Any? > >, hashBuilder: StringBuilder, maxNodes: Int, includeBounds: Boolean) {
         if (node == null || out.size >= maxNodes) return
         if (!node.isVisibleToUser) return
 
@@ -290,7 +284,7 @@ class FiveAccessibilityService : AccessibilityService() {
             val nodeId = "n${out.size + 1}"
             nodeCache[nodeId] = node
 
-            val entry = HashMap<String, Any?>()
+            val entry = HashMap< String, Any? >()
             entry["nodeId"] = nodeId
             entry["class"] = cls
             if (text.isNotEmpty()) entry["text"] = text
@@ -309,7 +303,7 @@ class FiveAccessibilityService : AccessibilityService() {
             if (includeBounds) {
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
-                val bounds = HashMap<String, Int>()
+                val bounds = HashMap< String, Int >()
                 bounds["left"] = rect.left
                 bounds["top"] = rect.top
                 bounds["right"] = rect.right
